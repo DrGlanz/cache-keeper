@@ -1,0 +1,14 @@
+{
+  "name": "cache-keeper",
+  "description": "Cache-Keeper: Prompt-Cache-Restzeit, Sitzungskosten und Warmhalten für Claude Code.",
+  "owner": {
+    "name": "DrGlanz"
+  },
+  "plugins": [
+    {
+      "name": "cache-keeper",
+      "source": "./claude-code",
+      "description": "Zeigt die Restzeit des Prompt-Caches, die Sitzungskosten und hält den Cache auf Wunsch warm."
+    }
+  ]
+}

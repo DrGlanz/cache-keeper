@@ -1,0 +1,545 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, SessionPromptCache, Timer } from 'claude-code'
+
+import type { Bericht, CacheStand, Halten } from '../types'
+import {
+  Leser, MARKE, addiere, dauer, dollar, leer, neuaufbau, summe, tausender, utf8Laenge, uhrzeit,
+} from './preise'
+import type { Spur } from './preise'
+
+type $ = EngineInterface
+
+const P = 'cache-keeper'
+const PANE = 'cache-keeper'
+const MAX = 8
+const STUECK = 4 * 1024 * 1024 - 1024
+
+const jetzt = atom({ plugin: 'cache-keeper', key: 'jetzt' } as const, 0)
+const cache = atom({ plugin: 'cache-keeper', key: 'cache' } as const, null, { shape: 'cache-1' })
+const halten = atom({ plugin: 'cache-keeper', key: 'halten' } as const, { an: false, anzahl: 0 } as Halten, { shape: 'halten-1' })
+const bericht = atom({ plugin: 'cache-keeper', key: 'bericht' } as const, null, { shape: 'bericht-3' })
+
+const TEXTE = [
+  'Ich überlege noch, bin gleich zurück.',
+  'Gab es seit deiner letzten Meldung etwas Neues? Kurze Antwort genügt.',
+  'Ich überlege noch.',
+  'Bin noch nicht so weit, bitte kurz warten.',
+]
+
+// Laufzeitzustand des Moduls (beginnt bei jedem Neuladen von vorn).
+let gestartet = false
+let haupt: Leser | null = null
+let hauptPfad = ''
+// Kosten vor einem /clear: Claude Code fängt dann bei null an, die Summe nicht.
+let vorClear = 0
+let letzteSumme = 0
+let letzteEngine: number | undefined
+let ausstehendClear: { summe: number; engine?: number } | null = null
+// Nur ein echtes /clear trägt die Kosten weiter, nicht /resume oder /branch.
+let clearGemeldet = false
+const agenten = new Map<string, { leser: Leser; name: string }>()
+let zaehlenTimer: Timer | undefined
+let haltenTimer: Timer | undefined
+let laeuftZaehlen = false
+let hauptTurns = 0
+let besetztVersuche = 0
+
+// Cache-Stand und Warmhalten bleiben mit der Unterhaltung gespeichert: Beendet
+// die App eine ruhende Sitzung und startet sie neu, kommen sie zurück.
+// Die App verlangt dafür ausgeschriebene Aufrufe von $.state.set.
+async function merkeCache($: $, v: CacheStand | null) {
+  await $.state.set({ plugin: 'cache-keeper', key: 'cache' }, { shape: 'cache-1', value: v }, { lasts: 'transcript' })
+}
+async function merkeHalten($: $, aendern: (h: Halten) => Halten) {
+  const v = aendern(await read($, halten))
+  await $.state.set({ plugin: 'cache-keeper', key: 'halten' }, { shape: 'halten-1', value: v }, { lasts: 'transcript' })
+  return v
+}
+
+/** Cache-Stand aus dem Protokoll, wenn die App selbst (noch) nichts meldet. */
+function ausSpur(s: Spur | undefined): CacheStand | null {
+  if (!s || !s.tokens) return null
+  const ttl = s.ttl ?? '1h'
+  return {
+    // Nach einer Zusammenfassung ist der alte Cache wertlos: gleich "kalt".
+    expiresAt: s.kompaktiert ? s.at : s.at + (ttl === '1h' ? 60 : 5) * 60_000,
+    ttl,
+    isWarm: !s.kompaktiert,
+    recacheTokens: s.tokens,
+    geschaetzt: true,
+  }
+}
+
+function stand(pc: SessionPromptCache | undefined): CacheStand | null {
+  if (!pc) return null
+  return {
+    expiresAt: pc.expiresAt,
+    ttl: pc.ttl,
+    isWarm: pc.isWarm,
+    recacheTokens: pc.recacheTokens,
+    lastMissCauses: pc.lastMissCauses?.map(String),
+  }
+}
+
+/** Liest neue Zeilen einer Protokolldatei ab dem gemerkten Versatz. */
+async function nachlesen($: $, pfad: string, leser: Leser) {
+  const { size } = await $.fs.stat(pfad)
+  if (size < leser.offset) leser.offset = 0
+  while (leser.offset < size) {
+    const text = await $.fs.read(pfad, { offset: leser.offset, length: STUECK })
+    if (typeof text !== 'string' || text.length === 0) break
+    const ende = text.lastIndexOf('\n')
+    if (ende < 0) {
+      // Zeile laenger als ein Stueck oder noch nicht fertig geschrieben.
+      if (leser.offset + STUECK < size) leser.offset += STUECK
+      break
+    }
+    const fertig = text.slice(0, ende + 1)
+    leser.zeilen(fertig)
+    leser.offset += utf8Laenge(fertig)
+  }
+}
+
+async function zaehlen($: $) {
+  if (laeuftZaehlen) return
+  laeuftZaehlen = true
+  try {
+    const { transcriptPath } = await $.session.info()
+    if (!transcriptPath) return
+    if (!haupt || hauptPfad !== transcriptPath) {
+      if (haupt && clearGemeldet) {
+        // /clear: die Kosten bis hier bleiben in der Summe (nur die Aufschlüsselung
+        // beginnt neu), auch über ein früheres /clear hinweg.
+        ausstehendClear = { summe: letzteSumme, engine: letzteEngine }
+      } else {
+        // Erster Start, Neustart, /resume, /branch: der Stand dieses Chats.
+        vorClear = Number(await $.store.get(`vorClear:${transcriptPath}`)) || 0
+      }
+      clearGemeldet = false
+      haupt = new Leser()
+      hauptPfad = transcriptPath
+      agenten.clear()
+    }
+    await nachlesen($, transcriptPath, haupt)
+
+    // Meldet die App keinen Cache-Stand oder ist das Protokoll neuer als der
+    // gemerkte, die Restzeit aus der letzten Antwort schätzen.
+    const geschaetzt = ausSpur(haupt.spur)
+    const c = await read($, cache)
+    if (geschaetzt && (!c?.expiresAt || c.geschaetzt || geschaetzt.expiresAt! > c.expiresAt + 10 * 60_000)) {
+      await merkeCache($, geschaetzt)
+      await scharfStellen($)
+    }
+
+    const ordner = transcriptPath.replace(/\.jsonl$/, '') + '/subagents'
+    if (await $.fs.exists(ordner)) {
+      for (const f of await $.fs.list(ordner)) {
+        if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
+        let a = agenten.get(f.name)
+        if (!a) {
+          let name = f.name.replace(/\.jsonl$/, '')
+          try {
+            const meta = JSON.parse(String(await $.fs.read(`${ordner}/${name}.meta.json`)))
+            name = meta.description || meta.agentType || name
+          } catch {}
+          a = { leser: new Leser(), name }
+          agenten.set(f.name, a)
+        }
+        if (f.size > a.leser.offset) await nachlesen($, `${ordner}/${f.name}`, a.leser)
+      }
+    }
+
+    const hb = haupt.bilanz()
+    const unbekannt = new Set(hb.unbekannt)
+    const liste: Bericht['agenten'] = []
+    for (const a of agenten.values()) {
+      const b = a.leser.bilanz()
+      for (const m of b.unbekannt) unbekannt.add(m)
+      const usd = summe(addiere(b.normal, b.ping))
+      if (usd > 0) liste.push({ name: a.name, usd })
+    }
+    liste.sort((x, y) => y.usd - x.usd)
+    const agentenUsd = liste.reduce((s, a) => s + a.usd, 0)
+    const protokollUsd = summe(hb.normal) + summe(hb.ping) + agentenUsd
+
+    // Claude Codes eigene Zählung (wie /cost) enthält auch Zusammenfassungen,
+    // Hintergrundanfragen und bei fortgesetzten Sitzungen deren Vorgänger.
+    const engine = (await $.session.usage()).cost?.usd
+    if (ausstehendClear) {
+      // Fängt Claude Code nach /clear bei null an, den alten Stand übernehmen.
+      const neuStart = engine === undefined || ausstehendClear.engine === undefined
+        || engine < ausstehendClear.engine
+      vorClear = neuStart ? ausstehendClear.summe : vorClear
+      ausstehendClear = null
+      await $.store.set(`vorClear:${transcriptPath}`, vorClear)
+    }
+    const basis = Math.max(engine ?? 0, protokollUsd)
+    letzteEngine = engine
+    letzteSumme = vorClear + basis
+    const neu: Bericht = {
+      haupt: hb.normal,
+      ping: hb.ping,
+      pingAnzahl: hb.pingAnzahl,
+      agenten: liste,
+      agentenUsd,
+      gesamt: letzteSumme,
+      modell: haupt.modell,
+      unbekannteModelle: [...unbekannt],
+      protokollUsd,
+      rest: basis - protokollUsd,
+      vorgaenger: haupt.vorgaenger,
+      vorClear,
+    }
+    await update($, bericht, () => neu)
+  } catch {
+    // Datei gerade nicht lesbar: beim naechsten Anlass erneut versuchen.
+  } finally {
+    laeuftZaehlen = false
+  }
+}
+
+function spaeterZaehlen($: $, ms = 1500) {
+  zaehlenTimer?.cancel()
+  zaehlenTimer = $.clock.after(ms, () => void zaehlen($))
+}
+
+// VORUEBERGEHEND ZUM TESTEN: Nachricht schon nach 10 min Stille statt kurz
+// vor Ablauf. Fuer den Normalbetrieb auf null setzen.
+const TEST_STILLE_MS: number | null = null
+
+/** Wann die naechste Warmhalte-Nachricht gesendet wird. */
+function sendezeit(c: CacheStand): number {
+  const ablauf = c.expiresAt ?? 0
+  const ttlMs = c.ttl === '1h' ? 60 * 60_000 : 5 * 60_000
+  const vorlauf = c.ttl === '1h' ? 5 * 60_000 : 60_000
+  const normal = ablauf - vorlauf
+  if (TEST_STILLE_MS === null) return normal
+  return Math.min(normal, ablauf - ttlMs + TEST_STILLE_MS)
+}
+
+/** Stellt den Zeitgeber fuer die naechste Warmhalte-Nachricht. */
+async function scharfStellen($: $) {
+  haltenTimer?.cancel()
+  haltenTimer = undefined
+  const hl = await read($, halten)
+  const c = await read($, cache)
+  if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
+  const nun = await $.clock.now()
+  if (nun >= c.expiresAt) return
+  const warte = Math.max(1000, sendezeit(c) - nun)
+  haltenTimer = $.clock.after(warte, () => void feuern($))
+}
+
+async function feuern($: $) {
+  const hl = await read($, halten)
+  const c = await read($, cache)
+  if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
+  const nun = await $.clock.now()
+  if (nun >= c.expiresAt) return // schon kalt: Senden lohnt nicht mehr
+  if (hauptTurns > 0 && besetztVersuche < 20) {
+    // Claude arbeitet gerade: in 30 s erneut pruefen (hoechstens 10 min lang,
+    // falls ein Arbeitsende nicht gemeldet wurde).
+    besetztVersuche++
+    haltenTimer = $.clock.after(30_000, () => void feuern($))
+    return
+  }
+  besetztVersuche = 0
+  hauptTurns = 0
+  const n = hl.anzahl + 1
+  const satz = TEXTE[(n - 1) % TEXTE.length]
+  await merkeHalten($, x => ({ ...x, anzahl: n, letzteAt: nun }))
+  $.ui.toast(`⟳ Cache wird aufgefrischt (${n}/${MAX})`)
+  try {
+    await $.prompt.submit({
+      text: `${MARKE} ${n}/${MAX} (automatisch): ${satz} Keine Aktion nötig, antworte in einem Satz.`,
+    })
+  } catch {
+    $.ui.toast('Cache-Keeper: Nachricht konnte nicht gesendet werden')
+  }
+}
+
+async function starten($: $) {
+  if (gestartet) return
+  gestartet = true
+  // Nach einem Neustart meldet die App bis zur nächsten Anfrage keinen Cache:
+  // dann den gemerkten bzw. aus dem Protokoll geschätzten Stand behalten.
+  const u = await $.session.usage()
+  const s = stand(u.promptCache)
+  if (s?.expiresAt) await merkeCache($, s)
+  const tick = async () => {
+    const t = await $.clock.now()
+    await update($, jetzt, () => t)
+  }
+  await tick()
+  $.clock.every(1000, () => void tick())
+  await scharfStellen($)
+  void zaehlen($)
+}
+
+async function paneOeffnen($: $) {
+  await $.ui.open({ id: PANE, title: 'Cache & Kosten' })
+}
+
+async function umschalten($: $, an?: boolean) {
+  if (an !== undefined && (await read($, halten)).an === an) return
+  const neu = await merkeHalten($, hl => ({ ...hl, an: an ?? !hl.an, anzahl: 0 }))
+  await scharfStellen($)
+  return neu
+}
+
+const HEX: Record<string, string> = { success: '#2f8f5b', warning: '#c48a12', error: '#c0392b' }
+
+/** Countdown-Ring als SVG (nur Oberflaechen mit Vektorgrafik). */
+function ringSvg(anteil: number, farbe: string): string {
+  const u = 2 * Math.PI * 27
+  const bogen = anteil > 0.005
+    ? `<circle cx="32" cy="32" r="27" fill="none" stroke="${HEX[farbe] ?? '#2f8f5b'}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${u.toFixed(2)}" stroke-dashoffset="${(u * (1 - anteil)).toFixed(2)}" transform="rotate(-90 32 32)"/>`
+    : ''
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><circle cx="32" cy="32" r="27" fill="none" stroke="rgba(128,128,128,0.22)" stroke-width="7"/>${bogen}</svg>`
+}
+
+function farbeFuer(c: CacheStand | null, nun: number) {
+  if (!c?.expiresAt || nun >= c.expiresAt) return 'error'
+  return c.expiresAt - nun < 10 * 60_000 ? 'warning' : 'success'
+}
+
+export const register: Register = on => {
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') clearGemeldet = true
+    return next(e)
+  })
+
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'cache',
+      description: 'Cache & Kosten anzeigen; "/cache warm an" bzw. "aus" schaltet das Warmhalten',
+    })
+    await starten($)
+    return next(e)
+  })
+
+  on('session.measure', async ($, e, next) => {
+    await starten($)
+    if (e.changed.includes('promptCache')) {
+      const s = stand(e.promptCache)
+      if (s?.expiresAt) {
+        await merkeCache($, s)
+        await scharfStellen($)
+      }
+    }
+    if (e.changed.includes('cost') || e.changed.includes('promptCache')) spaeterZaehlen($)
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) hauptTurns++
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (!(e as { agentId?: string }).agentId) hauptTurns = Math.max(0, hauptTurns - 1)
+    spaeterZaehlen($)
+    return r
+  })
+
+  // Schreibt der Mensch selbst, beginnt die Zaehlung von vorn.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'composer') {
+      const hl = await read($, halten)
+      if (hl.anzahl > 0) {
+        await merkeHalten($, x => ({ ...x, anzahl: 0 }))
+      }
+    }
+    return next(e)
+ }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'cache' }, async ($, e) => {
+    const a = e.args.trim().toLowerCase()
+    if (/^warm\s+an$/.test(a)) {
+      await umschalten($, true)
+      return { text: `Warmhalten an: höchstens ${MAX} Nachrichten, je kurz vor Ablauf des Caches.` }
+    }
+    if (/^warm\s+aus$/.test(a)) {
+      await umschalten($, false)
+      return { text: 'Warmhalten aus.' }
+    }
+    await paneOeffnen($)
+    return { text: 'Fenster „Cache & Kosten“ geöffnet. Warmhalten: /cache warm an | aus' }
+  })
+
+
+  // Leiste: eine einzige Zeile. Links die Kurzinfo, die bei Platzmangel hinten
+  // abgeschnitten wird; rechts immer der Details-Knopf. Nie ein Umbruch.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    await starten($)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const nun = await read($, jetzt)
+    const c = await read($, cache)
+    const b = await read($, bericht)
+    const hl = await read($, halten)
+    const farbe = farbeFuer(c, nun)
+    const kalt = !c?.expiresAt || nun >= c.expiresAt
+    const nb = c?.recacheTokens && b ? neuaufbau(c.recacheTokens, b.modell, c.ttl) : undefined
+    const unsicher = (b?.unbekannteModelle.length ?? 0) > 0
+
+    const teile: string[] = []
+    teile.push(c?.expiresAt ? (kalt ? 'Cache kalt' : `Cache ${dauer(c.expiresAt - nun)}`) : 'Cache –')
+    if (b) teile.push(`Sitzung ${dollar(b.gesamt)}${unsicher ? ' ⚠' : ''}`)
+    if (nb && !kalt) teile.push(`Auffrischen ≈ ${dollar(nb.auffrischen)}`)
+    if (nb) teile.push(kalt ? `Neuaufbau fällig ≈ ${dollar(nb.neu)}` : `Neuaufbau ≈ ${dollar(nb.neu)}`)
+    if (hl.an) teile.push(`Warmhalten an ${hl.anzahl}/${MAX}`)
+
+    return (
+      <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="nowrap" width="100%">
+        <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+          <Text wrap="truncate-end" maxLines={1} tabular color={farbe === 'success' ? undefined : farbe}>
+            <Text color={farbe}>●</Text>
+            {`  ${teile.join('  ·  ')}`}
+          </Text>
+        </Box>
+        <Box flexShrink={0}>
+          <Button key="details" label="Details" onPress={() => paneOeffnen($)} />
+        </Box>
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    await starten($)
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    const Svg = 'Svg' in els ? els.Svg : undefined
+    const nun = await read($, jetzt)
+    const c = await read($, cache)
+    const b = await read($, bericht)
+    const hl = await read($, halten)
+    const farbe = farbeFuer(c, nun)
+
+    const ttlMs = c?.ttl === '5m' ? 5 * 60_000 : 60 * 60_000
+    const rest = c?.expiresAt ? c.expiresAt - nun : 0
+    const anteil = Math.max(0, Math.min(1, rest / ttlMs))
+    const kalt = !c?.expiresAt || rest <= 0
+    const nb = c?.recacheTokens && b ? neuaufbau(c.recacheTokens, b.modell, c.ttl) : undefined
+    const naechste = hl.an && hl.anzahl < MAX && c?.expiresAt && !kalt ? sendezeit(c) : undefined
+    const k = b?.haupt ?? leer()
+
+    const karte = (titel: string, ...inhalt: RenderChildren[]) => (
+      <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" paddingX="sm" paddingY="xs">
+        <Text weight="semibold">{titel}</Text>
+        {inhalt}
+      </Box>
+    )
+    const zeile = (l: string, r: string, art: 'normal' | 'klein' | 'fett' = 'normal') => (
+      <Box flexDirection="row" justifyContent="space-between" gap="sm">
+        <Text dimColor={art === 'klein'} weight={art === 'fett' ? 'semibold' : undefined} wrap="truncate-end">
+          {art === 'klein' ? `  ${l}` : l}
+        </Text>
+        <Box flexShrink={0}>
+          <Text tabular dimColor={art === 'klein'} weight={art === 'fett' ? 'semibold' : undefined} wrap="clip">{r}</Text>
+        </Box>
+      </Box>
+    )
+    const balken = (
+      <Box flexDirection="row" width="100%">
+        {anteil > 0 && <Box flexGrow={anteil} backgroundColor={farbe}><Text size="caption"> </Text></Box>}
+        {anteil < 1 && <Box flexGrow={1 - anteil} backgroundColor="subtle"><Text size="caption"> </Text></Box>}
+      </Box>
+    )
+    const kaestchen = (
+      <Box flexDirection="row" gap="xs">
+        {Array.from({ length: MAX }, (_, i) => (
+          <Box backgroundColor={i < hl.anzahl ? 'success' : 'rgba(128,128,128,0.22)'} paddingX="sm">
+            <Text size="caption"> </Text>
+          </Box>
+        ))}
+      </Box>
+    )
+    const zeitBlock = (
+      <Box flexDirection="column">
+        <Text size="title" weight="bold" tabular color={farbe}>
+          {c?.expiresAt ? (kalt ? 'kalt' : dauer(rest)) : '–'}
+        </Text>
+        <Text dimColor size="footnote">
+          {c?.expiresAt ? (kalt ? `abgelaufen ${uhrzeit(c.expiresAt)}` : `läuft ab ${uhrzeit(c.expiresAt)}`) : 'noch keine Antwort'}
+        </Text>
+        <Text dimColor size="footnote">
+          {`Lebensdauer ${c?.ttl === '5m' ? '5 min' : '1 h'}${c?.geschaetzt ? ' · aus Protokoll geschätzt' : ''}`}
+        </Text>
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" gap="sm" padding="sm">
+        {Svg ? (
+          <Box flexDirection="row" gap="md" alignItems="center">
+            <Svg source={ringSvg(anteil, farbe)} alt={`Restzeit ${Math.round(anteil * 100)} Prozent`} width={64} height={64} />
+            {zeitBlock}
+          </Box>
+        ) : (
+          <Box flexDirection="column" gap="xs">{zeitBlock}{balken}</Box>
+        )}
+
+        {karte('Cache-Kosten',
+          nb && c?.recacheTokens ? (
+            <Box flexDirection="column">
+              {zeile('Im Cache', `${tausender(c.recacheTokens)} Tok.`, 'klein')}
+              {zeile('Auffrischen', dollar(nb.auffrischen))}
+              {zeile('Neuaufbau', dollar(nb.neu), 'fett')}
+            </Box>
+          ) : <Text dimColor>noch nicht bekannt</Text>,
+          c?.lastMissCauses?.length
+            ? <Text dimColor size="footnote">{`Letzter Fehltreffer: ${c.lastMissCauses.join(', ')}`}</Text>
+            : null,
+        )}
+
+        {karte('Warmhalten',
+          <Box flexDirection="row" gap="sm" alignItems="center" justifyContent="space-between">
+            <Box flexDirection="row" gap="xs">
+              <Button key="halten-aus" label="Aus" variant={hl.an ? 'secondary' : 'primary'} onPress={() => umschalten($, false)} />
+              <Button key="halten-an" label="An" variant={hl.an ? 'primary' : 'secondary'} onPress={() => umschalten($, true)} />
+            </Box>
+            <Text tabular dimColor>{`${hl.anzahl}/${MAX}`}</Text>
+          </Box>,
+          kaestchen,
+          <Text dimColor size="footnote">
+            {naechste
+              ? `Nächste Nachricht um ${uhrzeit(naechste)}, falls du bis dahin nichts schreibst.`
+              : hl.an && hl.anzahl >= MAX
+                ? 'Obergrenze erreicht. Schreibst du selbst, beginnt die Zählung neu.'
+                : `Schickt 5 min vor Ablauf eine kurze Nachricht, höchstens ${MAX}×, je ≈ ${nb ? dollar(nb.auffrischen) : 'ein paar Cent'}.`}
+          </Text>,
+        )}
+
+        {karte('Kosten (API-Preise)',
+          b ? (
+            <Box flexDirection="column">
+              {zeile('Hauptchat', dollar(summe(k)))}
+              {zeile('Eingabe', dollar(k.ein), 'klein')}
+              {zeile('Ausgabe', dollar(k.aus), 'klein')}
+              {zeile('Cache lesen', dollar(k.lesen), 'klein')}
+              {zeile('Cache schreiben', dollar(k.schreiben), 'klein')}
+              {b.pingAnzahl > 0 && zeile(`Warmhalten (${b.pingAnzahl}×)`, dollar(summe(b.ping)))}
+              {b.agenten.length === 0
+                ? zeile('Subagenten', 'keine', 'klein')
+                : b.agenten.slice(0, 12).map(a => zeile(a.name, dollar(a.usd)))}
+              {b.agenten.length > 12 && zeile(`… ${b.agenten.length - 12} weitere`, dollar(b.agenten.slice(12).reduce((s, a) => s + a.usd, 0)))}
+              {b.rest >= 0.005 && zeile(
+                b.vorgaenger ? 'Vorgänger-Sitzung, Zusammenfassungen, Hintergrund' : 'Zusammenfassungen, Hintergrund',
+                dollar(b.rest))}
+              {b.vorClear >= 0.005 && zeile('Vor /clear', dollar(b.vorClear))}
+              {zeile('Summe', dollar(b.gesamt), 'fett')}
+            </Box>
+          ) : <Text dimColor>wird gelesen …</Text>,
+          b && b.unbekannteModelle.length > 0
+            ? <Text color="warning" size="footnote">{`⚠ Preis unbekannt für ${b.unbekannteModelle.join(', ')}. Wie Opus 5.5 gerechnet, Summe darum nur ungefähr.`}</Text>
+            : null,
+        )}
+        <Text dimColor size="footnote">
+          {`Schätzung aus Token-Zahlen × Listenpreis${b?.modell ? ` (${b.modell})` : ''}, keine Rechnung.`}
+        </Text>
+      </Box>
+    )
+  })
+}

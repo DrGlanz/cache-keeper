@@ -1,0 +1,232 @@
+import type { Posten } from '../types'
+
+/** Listenpreise in US-Dollar je Million Tokens (Stand 03.11.2026). */
+type Preis = { ein: number; aus: number; lesen: number }
+
+// Laengere Kennungen zuerst: Es zaehlt der erste passende Anfang.
+const PREISE: [string, Preis][] = [
+  ['claude-fable-5-2', { ein: 8, aus: 40, lesen: 0.2 }],
+  ['claude-mythos-5-2', { ein: 8, aus: 40, lesen: 0.2 }],
+  ['claude-fable-5-1', { ein: 10, aus: 50, lesen: 0.25 }],
+  ['claude-mythos-5-1', { ein: 10, aus: 50, lesen: 0.25 }],
+  ['claude-fable-5', { ein: 10, aus: 50, lesen: 1 }],
+  ['claude-mythos-5', { ein: 10, aus: 50, lesen: 1 }],
+  ['claude-opus-5-5', { ein: 4, aus: 20, lesen: 0.2 }],
+  ['claude-opus-5', { ein: 5, aus: 25, lesen: 0.5 }],
+  // Opus 4 und 4.1 (abgekuendigt) kosteten noch 15/75.
+  ['claude-opus-4-1', { ein: 15, aus: 75, lesen: 1.5 }],
+  ['claude-opus-4-2025', { ein: 15, aus: 75, lesen: 1.5 }],
+  ['claude-opus-4', { ein: 5, aus: 25, lesen: 0.5 }],
+  ['claude-sonnet-5-5', { ein: 2, aus: 10, lesen: 0.1 }],
+  ['claude-sonnet-5', { ein: 2, aus: 10, lesen: 0.2 }],
+  ['claude-sonnet-4', { ein: 3, aus: 15, lesen: 0.3 }],
+  ['claude-haiku-5-5', { ein: 0.1, aus: 0.5, lesen: 0.01 }],
+  ['claude-haiku-4', { ein: 1, aus: 5, lesen: 0.1 }],
+  ['claude-3-5-haiku', { ein: 0.8, aus: 4, lesen: 0.08 }],
+  ['claude-3-haiku', { ein: 0.25, aus: 1.25, lesen: 0.03 }],
+  ['claude-3-opus', { ein: 15, aus: 75, lesen: 1.5 }],
+  ['claude-3', { ein: 3, aus: 15, lesen: 0.3 }],
+]
+
+// Haiku 5.5 kostet bei Anfragen ueber 100.000 Tokens das Fuenffache.
+const HAIKU_55_GROSS: Preis = { ein: 0.5, aus: 2.5, lesen: 0.05 }
+
+const ERSATZ: Preis = { ein: 4, aus: 20, lesen: 0.2 } // Opus 5.5
+
+export function preisFuer(modell: string | undefined): { preis: Preis; bekannt: boolean } {
+  const id = (modell ?? '').toLowerCase().replace(/^.*?(claude-)/, '$1')
+  for (const [anfang, preis] of PREISE) {
+    if (id.startsWith(anfang)) return { preis, bekannt: true }
+  }
+  return { preis: ERSATZ, bekannt: false }
+}
+
+/** Faktor fuers Cache-Schreiben gegenueber dem Eingabepreis. */
+export const SCHREIB_FAKTOR = { '5m': 1.25, '1h': 2 } as const
+
+export type Nutzung = {
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_input_tokens?: number
+  cache_creation_input_tokens?: number
+  cache_creation?: { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number }
+  speed?: string
+}
+
+export const leer = (): Posten => ({ ein: 0, aus: 0, lesen: 0, schreiben: 0 })
+export const summe = (p: Posten) => p.ein + p.aus + p.lesen + p.schreiben
+export function addiere(a: Posten, b: Posten): Posten {
+  return { ein: a.ein + b.ein, aus: a.aus + b.aus, lesen: a.lesen + b.lesen, schreiben: a.schreiben + b.schreiben }
+}
+
+/** Kosten einer Antwort zu Listenpreisen. */
+export function kosten(modell: string | undefined, u: Nutzung): Posten {
+  let { preis } = preisFuer(modell)
+  const anfrage = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+  if ((modell ?? '').includes('claude-haiku-5-5') && anfrage > 100_000) preis = HAIKU_55_GROSS
+  const schnell = u.speed === 'fast' ? 2 : 1
+  const geschrieben = u.cache_creation_input_tokens ?? 0
+  const w1h = Math.min(geschrieben, u.cache_creation?.ephemeral_1h_input_tokens ?? 0)
+  const w5m = geschrieben - w1h
+  const m = schnell / 1e6
+  return {
+    ein: (u.input_tokens ?? 0) * preis.ein * m,
+    aus: (u.output_tokens ?? 0) * preis.aus * m,
+    lesen: (u.cache_read_input_tokens ?? 0) * preis.lesen * m,
+    schreiben: (w5m * SCHREIB_FAKTOR['5m'] + w1h * SCHREIB_FAKTOR['1h']) * preis.ein * m,
+  }
+}
+
+/** Kennzeichen am Anfang jeder Warmhalte-Nachricht. */
+export const MARKE = '⟳ Warmhalten'
+
+type Eintrag = { modell?: string; nutzung: Nutzung; ping: boolean }
+
+/** UTF-8-Laenge einer Zeichenkette in Bytes. */
+export function utf8Laenge(s: string): number {
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xd800 && c <= 0xdbff) { n += 4; i++ }
+    else n += 3
+  }
+  return n
+}
+
+function textVon(inhalt: unknown): string | undefined {
+  if (typeof inhalt === 'string') return inhalt
+  if (Array.isArray(inhalt)) {
+    for (const block of inhalt) {
+      if (block && typeof block === 'object' && (block as { type?: string }).type === 'text') {
+        return String((block as { text?: unknown }).text ?? '')
+      }
+    }
+  }
+  return undefined // nur Werkzeug-Ergebnisse
+}
+
+/**
+ * Liest eine Protokolldatei (.jsonl) stueckweise mit und sammelt die Nutzung
+ * jeder Antwort. Gleiche Antwort-IDs (gestreamte Teilzeilen) zaehlen einmal.
+ */
+/** Was das Protokoll über den Cache verrät, wenn die App selbst nichts meldet. */
+export type Spur = {
+  /** Zeitpunkt der letzten Antwort bzw. der letzten Zusammenfassung (ms). */
+  at: number
+  /** Größe der letzten Anfrage samt Antwort, also ungefähr der Cache. */
+  tokens: number
+  ttl?: '5m' | '1h'
+  /** Nach der letzten Antwort wurde zusammengefasst: Cache ist neu aufzubauen. */
+  kompaktiert: boolean
+}
+
+export class Leser {
+  offset = 0
+  modell?: string
+  spur?: Spur
+  /** Die Unterhaltung setzt eine andere fort (fortgesetzt oder abgespalten). */
+  vorgaenger = false
+  private nachId = new Map<string, Eintrag>()
+  private imPing = false
+
+  zeilen(text: string) {
+    for (const zeile of text.split('\n')) {
+      if (!zeile.trim()) continue
+      let z: any
+      try { z = JSON.parse(zeile) } catch { continue }
+      if (z?.type === 'derived-from' && Array.isArray(z.sessions)) {
+        if (z.sessions.some((x: any) => (x?.via === 'resume' || x?.via === 'fork') && x?.id && x.id !== z.sessionId)) {
+          this.vorgaenger = true
+        }
+      } else if (z?.type === 'system' && z.subtype === 'compact_boundary') {
+        const at = Date.parse(z.timestamp ?? '')
+        if (Number.isFinite(at)) {
+          this.spur = {
+            at,
+            tokens: Number(z.compactMetadata?.postTokens) || this.spur?.tokens || 0,
+            ttl: this.spur?.ttl,
+            kompaktiert: true,
+          }
+        }
+      } else if (z?.type === 'user' && !z.isMeta) {
+        const t = textVon(z.message?.content)
+        // Die App stellt Plugin-Nachrichten einen Vorspann voran; darum am
+        // Absender erkennen, sonst an der Marke irgendwo am Anfang.
+        if (t !== undefined) {
+          this.imPing = (z.origin?.name === 'cache-keeper' || z.origin?.name === 'cache-' + 'wacht')  // früherer Name || t.slice(0, 300).includes(MARKE)
+        }
+      } else if (z?.type === 'assistant') {
+        const msg = z.message
+        const id = msg?.id ?? z.uuid
+        if (!msg?.usage || !id || msg.model === '<synthetic>') continue
+        this.nachId.set(id, { modell: msg.model, nutzung: msg.usage, ping: this.imPing })
+        if (msg.model) this.modell = msg.model
+        const at = Date.parse(z.timestamp ?? '')
+        if (Number.isFinite(at)) {
+          const u: Nutzung = msg.usage
+          const w1 = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
+          const w5 = u.cache_creation?.ephemeral_5m_input_tokens ?? 0
+          this.spur = {
+            at,
+            tokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
+              + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0),
+            ttl: w1 > 0 ? '1h' : w5 > 0 ? '5m' : this.spur?.ttl,
+            kompaktiert: false,
+          }
+        }
+      }
+    }
+  }
+
+  /** Kosten getrennt nach normal und Warmhalten. */
+  bilanz(): { normal: Posten; ping: Posten; pingAnzahl: number; unbekannt: string[] } {
+    let normal = leer()
+    let ping = leer()
+    let pingAnzahl = 0
+    const unbekannt = new Set<string>()
+    for (const e of this.nachId.values()) {
+      const k = kosten(e.modell, e.nutzung)
+      if (!preisFuer(e.modell).bekannt) unbekannt.add(e.modell ?? '(ohne Namen)')
+      if (e.ping) { ping = addiere(ping, k); pingAnzahl++ } else normal = addiere(normal, k)
+    }
+    return { normal, ping, pingAnzahl, unbekannt: [...unbekannt] }
+  }
+}
+
+/** Kosten des Neuaufbaus und des Lesens fuer eine Cache-Groesse. */
+export function neuaufbau(tokens: number, modell: string | undefined, ttl: '5m' | '1h') {
+  const { preis } = preisFuer(modell)
+  const lesen = (tokens * preis.lesen) / 1e6
+  return {
+    neu: (tokens * preis.ein * SCHREIB_FAKTOR[ttl]) / 1e6,
+    lesen,
+    // Eine Warmhalte-Nachricht: ganzen Cache lesen, dazu grob 300 Tokens
+    // Frage und Antwort neu in den Cache schreiben und 200 Tokens Antwort.
+    auffrischen: lesen + (300 * preis.ein * SCHREIB_FAKTOR[ttl] + 200 * preis.aus) / 1e6,
+  }
+}
+
+export function dollar(x: number): string {
+  const s = x.toFixed(2)
+  return `${s.replace('.', ',')} $`
+}
+
+export function dauer(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sek = s % 60
+  const zz = (n: number) => String(n).padStart(2, '0')
+  return h > 0 ? `${h}:${zz(m)}:${zz(sek)}` : `${zz(m)}:${zz(sek)}`
+}
+
+export function uhrzeit(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export function tausender(n: number): string {
+  return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.')
+}
