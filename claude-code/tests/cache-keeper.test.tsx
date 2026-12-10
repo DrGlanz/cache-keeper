@@ -287,7 +287,7 @@ test('Nach einem Neustart liest das Plugin nur Neues, nicht das ganze Protokoll'
   vorher.zeilen(PROTOKOLL)
   vorher.offset = new TextEncoder().encode(PROTOKOLL).length
   const uhr = mock.clock(on, { now: jetzt })
-  mock.store(on, { 'lesen:/t/s.jsonl': { at: 0, haupt: vorher.stand(), agenten: {} } })
+  mock.store(on, { 'lesen:s': { at: 0, haupt: vorher.stand(), agenten: {} } })
   on('command.register', () => ({ value: { command: 'cache' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -335,5 +335,42 @@ test('Kennt die App das Protokoll beim Start noch nicht, holt das Plugin es kurz
   bereit = true
   await uhr.advance(6000)
   expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 3,00 \$/)
+  await leiste.unmount()
+})
+
+test('Sehr lange Pfade (ueber 256 Zeichen) gehen nicht in Speicherschluessel ein', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  const schluessel: string[] = []
+  on('store.get', (_, e) => {
+    const k = (e as { key: string }).key
+    schluessel.push(k)
+    if (k.length > 256) throw new Error('the key is over the 256 limit')
+    return { value: undefined } as never
+  })
+  on('store.set', (_, e) => {
+    const k = (e as { key: string }).key
+    schluessel.push(k)
+    if (k.length > 256) throw new Error('the key is over the 256 limit')
+    return { value: { isSet: true, version: 1 } } as never
+  })
+  on('store.delete', () => ({ value: undefined }) as never)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 7 } } }) as never)
+  const lang = 'C:/Users/x/AppData/Local/' + 'sehr-langer-ordnername/'.repeat(12) + '60fdb040-3ab1-4686-9c35-6baaef18b971.jsonl'
+  on('session.info', () => ({ value: { transcriptPath: lang } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(PROTOKOLL).length, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 7,00 \$/)
+  expect(schluessel.every(k => k.length <= 256)).toBe(true)
+  expect(schluessel).toContain('lesen:60fdb040-3ab1-4686-9c35-6baaef18b971')
   await leiste.unmount()
 })

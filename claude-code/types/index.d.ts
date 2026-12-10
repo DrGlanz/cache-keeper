@@ -45,6 +45,7 @@ declare module 'claude-code' {
       cache: Shaped<CacheStand | null>
       halten: Shaped<Halten>
       bericht: Shaped<Bericht | null>
+      diagnose: string
     }
   }
 }

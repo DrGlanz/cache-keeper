@@ -18,6 +18,8 @@ const jetzt = atom({ plugin: 'cache-keeper', key: 'jetzt' } as const, 0)
 const cache = atom({ plugin: 'cache-keeper', key: 'cache' } as const, null, { shape: 'cache-1' })
 const halten = atom({ plugin: 'cache-keeper', key: 'halten' } as const, { an: false, anzahl: 0 } as Halten, { shape: 'halten-1' })
 const bericht = atom({ plugin: 'cache-keeper', key: 'bericht' } as const, null, { shape: 'bericht-4' })
+/** Wo das Lesen gerade steht bzw. woran es zuletzt scheiterte (fürs Seitenfenster). */
+const diagnose = atom({ plugin: 'cache-keeper', key: 'diagnose' } as const, '')
 
 const TEXTE = [
   'Ich überlege noch, bin gleich zurück.',
@@ -42,6 +44,11 @@ let zaehlenTimer: Timer | undefined
 let haltenTimer: Timer | undefined
 let laeuftZaehlen = false
 let nochmal = false
+let stelle = ''
+
+async function schritt(_$: $, s: string) {
+  stelle = s
+}
 let hauptTurns = 0
 let besetztVersuche = 0
 
@@ -139,8 +146,17 @@ async function endeLesen($: $, pfad: string): Promise<Leser> {
   return l
 }
 
+/**
+ * Kurzer Name einer Unterhaltung für Speicherschlüssel: der Dateiname ohne
+ * Ordner. Ganze Pfade können länger sein als die 256 Zeichen, die ein
+ * Schlüssel haben darf.
+ */
+function kurz(pfad: string) {
+  return (pfad.split(/[\\/]/).pop() ?? pfad).replace(/\.jsonl$/, '').slice(-120)
+}
+
 function merkSchluessel(pfad: string) {
-  return `lesen:${pfad}`
+  return `lesen:${kurz(pfad)}`
 }
 
 async function lesestandLaden($: $, pfad: string): Promise<Gemerkt | undefined> {
@@ -161,10 +177,10 @@ async function lesestandSpeichern($: $, pfad: string) {
     await $.store.set(merkSchluessel(pfad), g)
     // Nur die zuletzt genutzten Unterhaltungen behalten.
     const index = ((await $.store.get('lesen-index')) ?? {}) as Record<string, number>
-    index[pfad] = g.at
+    index[kurz(pfad)] = g.at
     const alle = Object.entries(index).sort((x, y) => y[1] - x[1])
     for (const [alt] of alle.slice(MERKEN_MAX)) {
-      await $.store.delete(merkSchluessel(alt))
+      await $.store.delete(`lesen:${alt}`)
       delete index[alt]
     }
     await $.store.set('lesen-index', index)
@@ -209,7 +225,7 @@ async function berichten($: $, transcriptPath: string, liest: boolean) {
       || engine < ausstehendClear.engine
     vorClear = neuStart ? ausstehendClear.summe : vorClear
     ausstehendClear = null
-    await $.store.set(`vorClear:${transcriptPath}`, vorClear)
+    await $.store.set(`vorClear:${kurz(transcriptPath)}`, vorClear)
   }
   const basis = Math.max(engine ?? 0, protokollUsd)
   letzteEngine = engine
@@ -241,6 +257,7 @@ async function zaehlen($: $) {
   laeuftZaehlen = true
   nochmal = false
   try {
+    await schritt($, 'Protokoll suchen')
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) {
       // Direkt nach dem Start kennt die App das Protokoll manchmal noch nicht.
@@ -254,12 +271,13 @@ async function zaehlen($: $) {
         ausstehendClear = { summe: letzteSumme, engine: letzteEngine }
       } else {
         // Erster Start, Neustart, /resume, /branch: der Stand dieses Chats.
-        vorClear = Number(await $.store.get(`vorClear:${transcriptPath}`)) || 0
+        try { vorClear = Number(await $.store.get(`vorClear:${kurz(transcriptPath)}`)) || 0 } catch { vorClear = 0 }
       }
       clearGemeldet = false
       hauptPfad = transcriptPath
       agenten.clear()
       // Gemerkten Lesestand übernehmen: Dann ist nur Neues nachzulesen.
+      await schritt($, 'Lesestand laden')
       const g = await lesestandLaden($, transcriptPath)
       haupt = Leser.aus(g?.haupt)
       for (const [datei, a] of Object.entries(g?.agenten ?? {})) {
@@ -268,6 +286,7 @@ async function zaehlen($: $) {
       if (!g) {
         // Zum ersten Mal: Restzeit und Summe sofort aus dem Ende des Protokolls
         // und von Claude Code, die Aufschlüsselung danach im Hintergrund.
+        await schritt($, 'Ende des Protokolls lesen')
         try { await spurUebernehmen($, (await endeLesen($, transcriptPath)).spur) } catch {}
       } else {
         await spurUebernehmen($, haupt.spur)
@@ -277,7 +296,9 @@ async function zaehlen($: $) {
       await berichten($, transcriptPath, true)
       await lesestandSpeichern($, transcriptPath)
     }
+    await schritt($, 'Summe berechnen')
     await berichten($, transcriptPath, true)
+    await schritt($, 'Hauptprotokoll lesen')
 
     const leser = haupt
     if (!(await nachlesen($, transcriptPath, leser, zwischendurch))) {
@@ -311,9 +332,12 @@ async function zaehlen($: $) {
       }
     }
 
+    await schritt($, 'Abschluss')
     await berichten($, transcriptPath, false)
     await lesestandSpeichern($, transcriptPath)
-  } catch {
+    try { await update($, diagnose, () => '') } catch {}
+  } catch (fehler) {
+    try { await update($, diagnose, () => `bei „${stelle}“: ${String(fehler).slice(0, 300)}`) } catch {}
     // App noch nicht bereit oder Datei gerade nicht lesbar: gleich erneut versuchen,
     // nicht erst beim nächsten Anlass (der nach einem Neustart lange ausbleiben kann).
     nochmal = true
@@ -583,6 +607,7 @@ export const register: Register = on => {
     const c = await read($, cache)
     const b = await read($, bericht)
     const hl = await read($, halten)
+    const dg = await read($, diagnose)
     const farbe = farbeFuer(c, nun)
 
     const ttlMs = c?.ttl === '5m' ? 5 * 60_000 : 60 * 60_000
@@ -707,6 +732,7 @@ export const register: Register = on => {
             ? <Text color="warning" size="footnote">{`⚠ Preis unbekannt für ${b.unbekannteModelle.join(', ')}. Wie Opus 5.5 gerechnet, Summe darum nur ungefähr.`}</Text>
             : null,
         )}
+        {dg ? <Text color="warning" size="footnote">{`Lesefehler: ${dg}`}</Text> : null}
         <Text dimColor size="footnote">
           {`Schätzung aus Token-Zahlen × Listenpreis${b?.modell ? ` (${b.modell})` : ''}, keine Rechnung.`}
         </Text>
