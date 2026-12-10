@@ -35,7 +35,7 @@ let hauptPfad = ''
 // Kosten vor einem /clear: Claude Code fängt dann bei null an, die Summe nicht.
 let vorClear = 0
 let letzteSumme = 0
-let ausstehendClear: { summe: number } | null = null
+let ausstehendClear: { summe: number; von: string } | null = null
 // Nur ein echtes /clear trägt die Kosten weiter, nicht /resume oder /branch.
 let clearGemeldet = false
 const agenten = new Map<string, { leser: Leser; name: string }>()
@@ -173,7 +173,9 @@ async function nachlesen(
       const naechste = await naechsteZeile($, pfad, leser.offset + STUECK, size)
       if (naechste < 0) break // noch nicht fertig geschrieben: beim nächsten Mal
       if (naechste - leser.offset <= ZEILE_MAX) {
-        leser.zeilen(String(await $.fs.read(pfad, { offset: leser.offset, length: naechste - leser.offset })))
+        const lang = String(await $.fs.read(pfad, { offset: leser.offset, length: naechste - leser.offset }))
+        if (meinLauf !== undefined && meinLauf !== lauf) throw new Error('abgelöst')
+        leser.zeilen(lang)
       }
       leser.offset = naechste
       continue
@@ -191,9 +193,16 @@ async function nachlesen(
   return true
 }
 
+/** Leser fürs Hauptprotokoll: kennt die eigene Kennung (aus dem Dateinamen). */
+function hauptLeser(pfad: string, st?: LeserStand) {
+  const l = Leser.aus(st)
+  l.eigeneId = (pfad.split(/[\\/]/).pop() ?? '').replace(/\.jsonl$/, '')
+  return l
+}
+
 /** Liest nur das Ende des Hauptprotokolls: genug für die Restzeit des Caches. */
 async function endeLesen($: $, pfad: string): Promise<Leser> {
-  const l = new Leser()
+  const l = hauptLeser(pfad)
   const { size } = await $.fs.stat(pfad)
   l.offset = Math.max(0, size - STUECK)
   await nachlesen($, pfad, l)
@@ -360,26 +369,31 @@ async function zaehlen($: $) {
     }
     ohnePfad = 0
     if (!haupt || hauptPfad !== transcriptPath) {
-      if (haupt && clearGemeldet) {
-        // /clear: die Kosten bis hier bleiben in der Summe (nur die Aufschlüsselung
-        // beginnt neu), auch über ein früheres /clear hinweg. Die Summe hat
-        // session.end schon festgehalten.
-        ausstehendClear ??= { summe: letzteSumme }
-      } else {
+      // /clear: die Kosten bis hier bleiben in der Summe (nur die Aufschlüsselung
+      // beginnt neu), auch über ein früheres /clear hinweg. Die Summe hat
+      // session.end festgehalten; sie gilt nur für den ersten Chat nach genau
+      // dem Chat, in dem /clear getippt wurde.
+      const nachClear = !!(haupt && clearGemeldet && ausstehendClear && ausstehendClear.von === hauptPfad)
+      const warHaupt = !!haupt
+      clearGemeldet = false
+      if (!nachClear) {
         // Erster Start, Neustart, /resume, /branch: der Stand dieses Chats.
         ausstehendClear = null
-        try { vorClear = Number(await $.store.get(`vorClear:${kurz(transcriptPath)}`)) || 0 } catch { vorClear = 0 }
+        let v = 0
+        try { v = Number(await $.store.get(`vorClear:${kurz(transcriptPath)}`)) || 0 } catch {}
+        if (meinLauf !== lauf) return // inzwischen erneut gewechselt
+        vorClear = v
       }
       // Bei einem Wechsel im laufenden Prozess gilt die Restzeit des alten
       // Chats nicht mehr; die des neuen kommt aus dessen Protokoll bzw. von der App.
-      if (haupt) await merkeCache($, null)
-      clearGemeldet = false
+      if (warHaupt) await merkeCache($, null)
+      if (meinLauf !== lauf) return
       hauptPfad = transcriptPath
       agenten.clear()
       // Gemerkten Lesestand übernehmen: Dann ist nur Neues nachzulesen.
       await schritt($, 'Lesestand laden')
       const g = await lesestandLaden($, transcriptPath)
-      haupt = Leser.aus(g?.haupt)
+      haupt = hauptLeser(transcriptPath, g?.haupt)
       for (const [datei, a] of Object.entries(g?.agenten ?? {})) {
         agenten.set(datei, { name: a.name, leser: Leser.aus(a.stand) })
       }
@@ -412,7 +426,7 @@ async function zaehlen($: $) {
 
     const leser = haupt
     if (!(await nachlesen($, transcriptPath, leser, zwischendurch, meinLauf))) {
-      haupt = new Leser()
+      haupt = hauptLeser(transcriptPath)
       await nachlesen($, transcriptPath, haupt, zwischendurch, meinLauf)
     }
     if (meinLauf !== lauf) return
@@ -534,6 +548,20 @@ async function feuernUngesichert($: $, nr: number) {
     stelleZeitgeber($, nr, ABSTAND_MIN - (nun - hl.letzteAt))
     return
   }
+  // Unmittelbar vor dem Senden den Stand der App frisch lesen: Zwischenfragen
+  // und Zusammenfassungen ändern ihn ohne eigene Meldung.
+  const pc = (await $.session.usage()).promptCache
+  if (pc) {
+    // Kalt oder gerade umgeschrieben (Zusammenfassung): Eine Nachricht würde
+    // den Cache teuer neu aufbauen statt ihn aufzufrischen.
+    if (!pc.isWarm || !pc.expiresAt || pc.recacheTokens === undefined) return
+    if (pc.expiresAt > c.expiresAt + 5000) {
+      // Inzwischen aufgefrischt: später senden.
+      await merkeCache($, stand(pc))
+      if (nr === planNr) await scharfStellen($)
+      return
+    }
+  }
   if (nr !== planNr) return
   planNr++ // diese Planung ist verbraucht; die nächste stellt turn.complete
   haltenTimer = undefined
@@ -555,6 +583,18 @@ async function feuernUngesichert($: $, nr: number) {
 }
 
 let tickt = false
+let takt: Timer | undefined
+
+/** Sekundentakt für den Countdown. */
+function taktStellen($: $) {
+  takt?.cancel()
+  takt = $.clock.every(1000, async () => {
+    try {
+      const t = await $.clock.now()
+      await update($, jetzt, () => t)
+    } catch {}
+  })
+}
 
 async function starten($: $) {
   if (gestartet) return
@@ -568,7 +608,7 @@ async function starten($: $) {
         } catch {}
       }
       await tick()
-      $.clock.every(1000, () => void tick())
+      taktStellen($)
       tickt = true
     }
     // Nach einem Neustart meldet die App bis zur nächsten Anfrage keinen Cache:
@@ -578,12 +618,16 @@ async function starten($: $) {
     if (s?.expiresAt) await merkeCache($, s)
     await scharfStellen($)
   } catch {
-    // Die App ist noch nicht bereit (z. B. direkt nach einem Neustart):
-    // beim nächsten Anlass erneut versuchen.
+    // Die App ist noch nicht bereit (z. B. direkt nach einem Neustart): in
+    // 2 s erneut, höchstens zwei Minuten lang; danach beim nächsten Anlass.
+    // (Nie aus dem Zeichnen heraus: Dort darf das Plugin nichts speichern.)
     gestartet = false
+    if (++startVersuche <= 60) $.clock.after(2000, () => void starten($))
   }
   void zaehlen($)
 }
+
+let startVersuche = 0
 
 async function paneOeffnen($: $) {
   await $.ui.open({ id: PANE, title: 'Cache & Kosten' })
@@ -614,7 +658,6 @@ function farbeFuer(c: CacheStand | null, nun: number) {
 
 /** Die Leiste über dem Eingabefeld. */
 async function leiste($: $, Box: any, Text: any, Button: any) {
-  await starten($)
   const nun = await read($, jetzt)
   const c = await read($, cache)
   const b = await read($, bericht)
@@ -652,13 +695,15 @@ export const register: Register = on => {
     // mehr in Anzeige oder Summe schreibt.
     lauf++
     laeuftZaehlen = false
-    if (e.reason === 'clear') {
-      clearGemeldet = true
+    clearGemeldet = e.reason === 'clear'
+    if (clearGemeldet) {
       // Die Summe jetzt festhalten, solange die App noch für den alten Chat zählt.
       try {
         if (haupt) await berichten($, hauptPfad, false)
       } catch {}
-      ausstehendClear = { summe: letzteSumme }
+      ausstehendClear = { summe: letzteSumme, von: hauptPfad }
+    } else {
+      ausstehendClear = null
     }
     // Der Zeitplan gehört zum alten Chat.
     planNr++
@@ -691,6 +736,8 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     try {
       await starten($)
+      // Steht der Countdown (die App hat den Takt einmal abgelehnt): neu stellen.
+      if (tickt && (await $.clock.now()) - (await read($, jetzt)) > 5000) taktStellen($)
       if (e.changed.includes('promptCache')) {
         const s = stand(e.promptCache)
         if (s?.expiresAt) {
@@ -773,7 +820,6 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    await starten($)
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
     const Svg = 'Svg' in els ? els.Svg : undefined

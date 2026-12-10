@@ -567,3 +567,100 @@ test('Nach /clear gilt die Restzeit des alten Chats nicht mehr, und es wird nich
   await leiste.unmount()
   await fenster.unmount()
 })
+
+// ---- 0.7.1: Funde der dritten Prüfung ----
+
+test('P4: Ein Seiten-Chat zählt die kopierten Antworten seines Ursprungs nicht', () => {
+  const l = new Leser()
+  l.eigeneId = 'neu'
+  l.zeilen(jsonl([
+    { ...frage('alt', 0), sessionId: 'ursprung' }, { ...antwort('u1', 1), sessionId: 'ursprung' },
+    { ...frage('neu', 2), sessionId: 'neu' }, { ...antwort('n1', 3), sessionId: 'neu' },
+  ]))
+  expect(Math.abs(summe(l.bilanz().normal) - 20) < 1e-6).toBe(true)
+  // Ohne eigene Kennung (Subagenten-Protokolle) zählt alles.
+  const a = new Leser()
+  a.zeilen(jsonl([{ ...antwort('s1', 1), sessionId: 'eltern' }]))
+  expect(Math.abs(summe(a.bilanz().normal) - 20) < 1e-6).toBe(true)
+})
+
+test('P5: Eine selbst getippte Nachricht mit dem Zeichen ist kein Warmhalten', () => {
+  const l = new Leser()
+  l.zeilen(jsonl([
+    { ...frage('⟳ Warmhalten 2/8 kam zu früh', 0), origin: { kind: 'human' } },
+    antwort('m1', 1),
+  ]))
+  expect(l.bilanz().pingAnzahl).toBe(0)
+  expect(Math.abs(summe(l.bilanz().normal) - 20) < 1e-6).toBe(true)
+})
+
+test('Haiku 5.5: Neuaufbau über 100.000 Tokens zum fünffachen Preis', () => {
+  const klein = neuaufbau(100_000, 'claude-haiku-5-5', '1h')
+  const gross = neuaufbau(200_000, 'claude-haiku-5-5', '1h')
+  expect(Math.abs(gross.neu / klein.neu - 10) < 1e-9).toBe(true)
+})
+
+test('P3: Ist der Cache laut App inzwischen kalt, geht keine Warmhalte-Nachricht raus', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let warm = true
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 1 },
+      promptCache: { isWarm: warm, ttl: '1h', expiresAt: jetzt + 6 * MIN, recacheTokens: warm ? 135000 : undefined } },
+  }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', () => ({ value: '' }) as never)
+  on('fs.exists', () => ({ value: false }))
+  const gesendet: string[] = []
+  on('prompt.submit', (_, e) => {
+    gesendet.push(e.text)
+    return { text: e.text } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const fenster = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  await fenster.press({ key: 'halten-an' })
+  // Eine Zusammenfassung schreibt den Cache um, ohne dass die App es meldet.
+  warm = false
+  await uhr.advance(2 * MIN)
+  expect(gesendet.length).toBe(0)
+  await fenster.unmount()
+})
+
+test('P2: Ein /clear-Übertrag landet nicht in einem per /resume geöffneten anderen Chat', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let usd = 2
+  let pfad: string | undefined = '/t/a.jsonl'
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd } } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: pfad } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', () => ({ value: '' }) as never)
+  on('fs.exists', () => ({ value: false }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  // /clear, die App kennt das neue Protokoll noch nicht ...
+  await $.session.end({ reason: 'clear', sessionId: 'a', resume: {} } as never)
+  pfad = undefined
+  usd = 0
+  await uhr.advance(3000)
+  // ... und schon geht es per /resume in einen ganz anderen Chat.
+  await $.session.end({ reason: 'resume', sessionId: 'x', resume: {} } as never)
+  pfad = '/t/c.jsonl'
+  usd = 0.5
+  await $.session.measure({ context: { tokens: 1 }, rateLimits: [], cost: { usd }, changed: ['cost'] } as never)
+  await uhr.advance(6000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 0,50 \$/)
+  await leiste.unmount()
+})

@@ -146,6 +146,12 @@ export class Leser {
   spur?: Spur
   /** Die Unterhaltung setzt eine andere fort (fortgesetzt oder abgespalten). */
   vorgaenger = false
+  /**
+   * Kennung der Unterhaltung, nur beim Hauptprotokoll gesetzt. Ein Seiten-Chat
+   * oder Abzweig beginnt mit Zeilen des Ursprungs-Chats (andere sessionId):
+   * Die hat jener bezahlt, nicht dieser.
+   */
+  eigeneId?: string
   private imPing = false
   private normal = leer()
   private ping = leer()
@@ -217,6 +223,8 @@ export class Leser {
       if (!zeile.trim()) continue
       let z: any
       try { z = JSON.parse(zeile) } catch { continue }
+      if (this.eigeneId && typeof z?.sessionId === 'string' && z.sessionId !== this.eigeneId
+        && z.type !== 'derived-from') continue
       if (z?.type === 'derived-from' && Array.isArray(z.sessions)) {
         if (z.sessions.some((x: any) => (x?.via === 'resume' || x?.via === 'fork') && x?.id && x.id !== z.sessionId)) {
           this.vorgaenger = true
@@ -237,9 +245,12 @@ export class Leser {
         // Absender erkennen, sonst an der Marke irgendwo am Anfang.
         if (t !== undefined) {
           // 'cache-wacht' ist der frühere Name des Plugins (ältere Protokolle).
-          const absender = z.origin?.name
-          this.imPing = absender === 'cache-keeper' || absender === 'cache-wacht'
-            || t.slice(0, 300).includes(MARKE)
+          // Mit Herkunftsangabe zählt nur sie: Eine selbst getippte Nachricht,
+          // die das Zeichen enthält, ist kein Warmhalten.
+          const o = z.origin
+          this.imPing = o
+            ? o.name === 'cache-keeper' || o.name === 'cache-wacht'
+            : t.slice(0, 300).includes(MARKE)
           // Gezählt werden die Nachrichten, nicht die Antworten darauf (eine
           // Antwort mit Werkzeugaufruf besteht aus mehreren); Kopien nicht.
           const at = Date.parse(z.timestamp ?? '')
@@ -285,7 +296,8 @@ function minus(p: Posten): Posten {
 
 /** Kosten des Neuaufbaus und des Lesens fuer eine Cache-Groesse. */
 export function neuaufbau(tokens: number, modell: string | undefined, ttl: '5m' | '1h') {
-  const { preis } = preisFuer(modell)
+  let { preis } = preisFuer(modell)
+  if ((modell ?? '').includes('claude-haiku-5-5') && tokens > 100_000) preis = HAIKU_55_GROSS
   const lesen = (tokens * preis.lesen) / 1e6
   return {
     neu: (tokens * preis.ein * SCHREIB_FAKTOR[ttl]) / 1e6,
