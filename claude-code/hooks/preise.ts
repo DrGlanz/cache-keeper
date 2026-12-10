@@ -155,7 +155,10 @@ export class Leser {
         // Die App stellt Plugin-Nachrichten einen Vorspann voran; darum am
         // Absender erkennen, sonst an der Marke irgendwo am Anfang.
         if (t !== undefined) {
-          this.imPing = (z.origin?.name === 'cache-keeper' || z.origin?.name === 'cache-' + 'wacht')  // früherer Name || t.slice(0, 300).includes(MARKE)
+          // 'cache-wacht' ist der frühere Name des Plugins (ältere Protokolle).
+          const absender = z.origin?.name
+          this.imPing = absender === 'cache-keeper' || absender === 'cache-wacht'
+            || t.slice(0, 300).includes(MARKE)
         }
       } else if (z?.type === 'assistant') {
         const msg = z.message

@@ -245,3 +245,38 @@ test('Summe folgt Claude Codes eigener Zaehlung; der Rest steht als eigene Zeile
   await leiste.unmount()
   await fenster.unmount()
 })
+
+test('Warmhalte-Antworten werden auch ohne Absender an der Marke erkannt (auch vom alten Namen)', () => {
+  const l = new Leser()
+  l.zeilen([
+    { type: 'user', message: { role: 'user', content: 'Der Plugin-Vorspann: ⟳ Warmhalten 1/8 (automatisch): Ich überlege noch.' } },
+    { type: 'assistant', message: { id: 'a', model: 'claude-opus-5-5', usage: { input_tokens: 1, output_tokens: 1 } } },
+    { type: 'user', origin: { kind: 'plugin', name: 'cache-wacht' }, message: { role: 'user', content: 'x' } },
+    { type: 'assistant', message: { id: 'b', model: 'claude-opus-5-5', usage: { input_tokens: 1, output_tokens: 1 } } },
+    { type: 'user', message: { role: 'user', content: 'Normale Frage' } },
+    { type: 'assistant', message: { id: 'c', model: 'claude-opus-5-5', usage: { input_tokens: 1, output_tokens: 1 } } },
+  ].map(z => JSON.stringify(z)).join('\n') + '\n')
+  expect(l.bilanz().pingAnzahl).toBe(2)
+})
+
+test('Ist die App beim Start noch nicht bereit, erscheint die Leiste trotzdem', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => { throw new Error('noch nicht bereit') })
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: PROTOKOLL.length * 2, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect(await leiste.find({ type: 'Button', key: 'details' })).toBeDefined()
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/^●  Cache/)
+  await leiste.unmount()
+})

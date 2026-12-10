@@ -230,7 +230,14 @@ async function scharfStellen($: $) {
   haltenTimer = $.clock.after(warte, () => void feuern($))
 }
 
-async function feuern($: $) {
+function feuern($: $) {
+  return feuernUngesichert($).catch(() => {
+    // Zustand nicht lesbar: in einer Minute erneut versuchen.
+    haltenTimer = $.clock.after(60_000, () => void feuern($))
+  })
+}
+
+async function feuernUngesichert($: $) {
   const hl = await read($, halten)
   const c = await read($, cache)
   if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
@@ -258,21 +265,34 @@ async function feuern($: $) {
   }
 }
 
+let tickt = false
+
 async function starten($: $) {
   if (gestartet) return
   gestartet = true
-  // Nach einem Neustart meldet die App bis zur nächsten Anfrage keinen Cache:
-  // dann den gemerkten bzw. aus dem Protokoll geschätzten Stand behalten.
-  const u = await $.session.usage()
-  const s = stand(u.promptCache)
-  if (s?.expiresAt) await merkeCache($, s)
-  const tick = async () => {
-    const t = await $.clock.now()
-    await update($, jetzt, () => t)
+  try {
+    if (!tickt) {
+      const tick = async () => {
+        try {
+          const t = await $.clock.now()
+          await update($, jetzt, () => t)
+        } catch {}
+      }
+      await tick()
+      $.clock.every(1000, () => void tick())
+      tickt = true
+    }
+    // Nach einem Neustart meldet die App bis zur nächsten Anfrage keinen Cache:
+    // dann den gemerkten bzw. aus dem Protokoll geschätzten Stand behalten.
+    const u = await $.session.usage()
+    const s = stand(u.promptCache)
+    if (s?.expiresAt) await merkeCache($, s)
+    await scharfStellen($)
+  } catch {
+    // Die App ist noch nicht bereit (z. B. direkt nach einem Neustart):
+    // beim nächsten Anlass erneut versuchen.
+    gestartet = false
   }
-  await tick()
-  $.clock.every(1000, () => void tick())
-  await scharfStellen($)
   void zaehlen($)
 }
 
@@ -303,6 +323,40 @@ function farbeFuer(c: CacheStand | null, nun: number) {
   return c.expiresAt - nun < 10 * 60_000 ? 'warning' : 'success'
 }
 
+/** Die Leiste über dem Eingabefeld. */
+async function leiste($: $, Box: any, Text: any, Button: any) {
+  await starten($)
+  const nun = await read($, jetzt)
+  const c = await read($, cache)
+  const b = await read($, bericht)
+  const hl = await read($, halten)
+  const farbe = farbeFuer(c, nun)
+  const kalt = !c?.expiresAt || nun >= c.expiresAt
+  const nb = c?.recacheTokens && b ? neuaufbau(c.recacheTokens, b.modell, c.ttl) : undefined
+  const unsicher = (b?.unbekannteModelle.length ?? 0) > 0
+
+  const teile: string[] = []
+  teile.push(c?.expiresAt ? (kalt ? 'Cache kalt' : `Cache ${dauer(c.expiresAt - nun)}`) : 'Cache –')
+  if (b) teile.push(`Sitzung ${dollar(b.gesamt)}${unsicher ? ' ⚠' : ''}`)
+  if (nb && !kalt) teile.push(`Auffrischen ≈ ${dollar(nb.auffrischen)}`)
+  if (nb) teile.push(kalt ? `Neuaufbau fällig ≈ ${dollar(nb.neu)}` : `Neuaufbau ≈ ${dollar(nb.neu)}`)
+  if (hl.an) teile.push(`Warmhalten an ${hl.anzahl}/${MAX}`)
+
+  return (
+    <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="nowrap" width="100%">
+      <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+        <Text wrap="truncate-end" maxLines={1} tabular color={farbe === 'success' ? undefined : farbe}>
+          <Text color={farbe}>●</Text>
+          {`  ${teile.join('  ·  ')}`}
+        </Text>
+      </Box>
+      <Box flexShrink={0}>
+        <Button key="details" label="Details" onPress={() => paneOeffnen($)} />
+      </Box>
+    </Box>
+  )
+}
+
 export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') clearGemeldet = true
@@ -310,24 +364,28 @@ export const register: Register = on => {
   })
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'cache',
-      description: 'Cache & Kosten anzeigen; "/cache warm an" bzw. "aus" schaltet das Warmhalten',
-    })
+    try {
+      await $.command.register({
+        name: 'cache',
+        description: 'Cache & Kosten anzeigen; "/cache warm an" bzw. "aus" schaltet das Warmhalten',
+      })
+    } catch {}
     await starten($)
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
-    await starten($)
-    if (e.changed.includes('promptCache')) {
-      const s = stand(e.promptCache)
-      if (s?.expiresAt) {
-        await merkeCache($, s)
-        await scharfStellen($)
+    try {
+      await starten($)
+      if (e.changed.includes('promptCache')) {
+        const s = stand(e.promptCache)
+        if (s?.expiresAt) {
+          await merkeCache($, s)
+          await scharfStellen($)
+        }
       }
-    }
-    if (e.changed.includes('cost') || e.changed.includes('promptCache')) spaeterZaehlen($)
+      if (e.changed.includes('cost') || e.changed.includes('promptCache')) spaeterZaehlen($)
+    } catch {}
     return next(e)
   })
 
@@ -373,37 +431,22 @@ export const register: Register = on => {
   // abgeschnitten wird; rechts immer der Details-Knopf. Nie ein Umbruch.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    await starten($)
     const { Box, Text, Button } = $.ui.resolve(e)
-    const nun = await read($, jetzt)
-    const c = await read($, cache)
-    const b = await read($, bericht)
-    const hl = await read($, halten)
-    const farbe = farbeFuer(c, nun)
-    const kalt = !c?.expiresAt || nun >= c.expiresAt
-    const nb = c?.recacheTokens && b ? neuaufbau(c.recacheTokens, b.modell, c.ttl) : undefined
-    const unsicher = (b?.unbekannteModelle.length ?? 0) > 0
-
-    const teile: string[] = []
-    teile.push(c?.expiresAt ? (kalt ? 'Cache kalt' : `Cache ${dauer(c.expiresAt - nun)}`) : 'Cache –')
-    if (b) teile.push(`Sitzung ${dollar(b.gesamt)}${unsicher ? ' ⚠' : ''}`)
-    if (nb && !kalt) teile.push(`Auffrischen ≈ ${dollar(nb.auffrischen)}`)
-    if (nb) teile.push(kalt ? `Neuaufbau fällig ≈ ${dollar(nb.neu)}` : `Neuaufbau ≈ ${dollar(nb.neu)}`)
-    if (hl.an) teile.push(`Warmhalten an ${hl.anzahl}/${MAX}`)
-
-    return (
-      <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="nowrap" width="100%">
-        <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
-          <Text wrap="truncate-end" maxLines={1} tabular color={farbe === 'success' ? undefined : farbe}>
-            <Text color={farbe}>●</Text>
-            {`  ${teile.join('  ·  ')}`}
-          </Text>
+    try {
+      return await leiste($, Box, Text, Button)
+    } catch {
+      // Lieber eine Hinweiszeile als eine fehlende Leiste.
+      return (
+        <Box flexDirection="row" alignItems="center" gap="sm" flexWrap="nowrap" width="100%">
+          <Box flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
+            <Text wrap="truncate-end" maxLines={1} dimColor>●  Cache-Keeper: Daten werden gelesen …</Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Button key="details" label="Details" onPress={() => paneOeffnen($)} />
+          </Box>
         </Box>
-        <Box flexShrink={0}>
-          <Button key="details" label="Details" onPress={() => paneOeffnen($)} />
-        </Box>
-      </Box>
-    )
+      )
+    }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
