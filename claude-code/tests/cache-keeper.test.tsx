@@ -6,7 +6,7 @@ import { Leser, kosten, neuaufbau, summe } from '../hooks/preise'
 const MIN = 60_000
 
 // Ein kleines Sitzungsprotokoll: eine normale Antwort (zweimal gestreamt,
-// zaehlt einmal) und eine Antwort auf eine Warmhalte-Nachricht.
+// zählt einmal) und eine Antwort auf eine Warmhalte-Nachricht.
 const PROTOKOLL = [
   { type: 'user', message: { role: 'user', content: 'Hallo' } },
   { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 100000 } } },
@@ -32,7 +32,7 @@ test('Preise: Opus 5.5 mit 1-Stunden-Cache', () => {
   expect(Math.abs((nb.lesen) - (0.027)) < 1e-9).toBe(true)
 })
 
-test('Protokoll: gleiche Antwort zaehlt einmal, Warmhalten getrennt', () => {
+test('Protokoll: gleiche Antwort zählt einmal, Warmhalten getrennt', () => {
   const l = new Leser()
   l.zeilen(PROTOKOLL)
   const b = l.bilanz()
@@ -92,7 +92,7 @@ test('Leiste: eine Zeile mit Restzeit, Kosten, Neuaufbau und Details-Knopf', asy
   }
 })
 
-test('Warmhalten schickt kurz vor Ablauf eine Nachricht und zaehlt mit', async ($, on) => {
+test('Warmhalten schickt kurz vor Ablauf eine Nachricht und zählt mit', async ($, on) => {
   const uhr = welt(on, 1_000_000, 6)
   const gesendet: string[] = []
   on('prompt.submit', (_, e) => {
@@ -118,7 +118,7 @@ test('Warmhalten schickt kurz vor Ablauf eine Nachricht und zaehlt mit', async (
   await leiste.unmount()
 })
 
-test('Seitenfenster zeichnet sich auf jeder Oberflaeche', async ($, on) => {
+test('Seitenfenster zeichnet sich auf jeder Oberfläche', async ($, on) => {
   const uhr = welt(on, 1_000_000)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await uhr.advance(3000)
@@ -142,7 +142,7 @@ test('Unbekanntes Modell: kein Absturz, Warnung und Ersatzpreis', () => {
   expect(summe(b.normal)).toBe(4)
 })
 
-test('Haiku 5.5 ueber 100.000 Tokens kostet das Fuenffache', () => {
+test('Haiku 5.5 über 100.000 Tokens kostet das Fünffache', () => {
   expect(kosten('claude-haiku-5-5', { input_tokens: 50_000 }).ein).toBe(0.005)
   expect(Math.abs(kosten('claude-haiku-5-5', { input_tokens: 200_000 }).ein - 0.1) < 1e-12).toBe(true)
 })
@@ -195,7 +195,7 @@ test('Nach einer Zusammenfassung gilt der Cache als kalt', async ($, on) => {
   await leiste.unmount()
 })
 
-test('Summe folgt Claude Codes eigener Zaehlung; der Rest steht als eigene Zeile', async ($, on) => {
+test('Summe folgt Claude Codes eigener Zählung; der Rest steht als eigene Zeile', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   mock.store(on)
@@ -277,7 +277,9 @@ test('Ist die App beim Start noch nicht bereit, erscheint die Leiste trotzdem', 
   await uhr.advance(3000)
   const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
   expect(await leiste.find({ type: 'Button', key: 'details' })).toBeDefined()
-  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/^●  Cache/)
+  // Die echte Leiste (noch ohne Restzeit), nicht die Notzeile eines Fehlers.
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/^●  Cache –/)
+  expect(await leiste.find({ type: 'Text', text: /Daten werden gelesen/ })).toBeUndefined()
   await leiste.unmount()
 })
 
@@ -343,7 +345,7 @@ test('Kennt die App das Protokoll beim Start noch nicht, holt das Plugin es kurz
   await leiste.unmount()
 })
 
-test('Sehr lange Pfade (ueber 256 Zeichen) gehen nicht in Speicherschluessel ein', async ($, on) => {
+test('Sehr lange Pfade (über 256 Zeichen) gehen nicht in Speicherschlüssel ein', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   const schluessel: string[] = []
@@ -363,7 +365,7 @@ test('Sehr lange Pfade (ueber 256 Zeichen) gehen nicht in Speicherschluessel ein
   on('command.register', () => ({ value: { command: 'cache' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 7 } } }) as never)
-  const lang = 'C:/Users/x/AppData/Local/' + 'sehr-langer-ordnername/'.repeat(12) + '60fdb040-3ab1-4686-9c35-6baaef18b971.jsonl'
+  const lang = 'C:/Users/x/AppData/Local/' + 'sehr-langer-ordnername/'.repeat(12) + '0a1b2c3d-1111-4222-8333-944455556666.jsonl'
   on('session.info', () => ({ value: { transcriptPath: lang } }) as never)
   on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(PROTOKOLL).length, mtimeMs: 0, isLink: false } }) as never)
   on('fs.read', (_, e) => {
@@ -376,11 +378,11 @@ test('Sehr lange Pfade (ueber 256 Zeichen) gehen nicht in Speicherschluessel ein
   const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
   expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 7,00 \$/)
   expect(schluessel.every(k => k.length <= 256)).toBe(true)
-  expect(schluessel).toContain('lesen:60fdb040-3ab1-4686-9c35-6baaef18b971')
+  expect(schluessel).toContain('lesen:0a1b2c3d-1111-4222-8333-944455556666')
   await leiste.unmount()
 })
 
-// ---- 0.7.0: Funde der Codeprüfung ----
+// ---- Doppelte Abschnitte, lange Zeilen, Chatwechsel, voller Speicher ----
 
 const T0 = Date.parse('2026-12-10T10:00:00Z')
 const zeit = (min: number) => new Date(T0 + min * MIN).toISOString()
@@ -391,7 +393,7 @@ const antwort = (id: string, min: number, aus = 1_000_000) => ({
 const frage = (text: string, min: number) => ({ type: 'user', timestamp: zeit(min), message: { role: 'user', content: text } })
 const jsonl = (z: object[]) => z.map(x => JSON.stringify(x)).join('\n') + '\n'
 
-test('K1: Ein später angehängter zweiter Abdruck des Verlaufs zählt nicht noch einmal', () => {
+test('Ein später angehängter zweiter Abdruck des Verlaufs zählt nicht noch einmal', () => {
   const l = new Leser()
   const verlauf = [frage('a', 0), antwort('m1', 1), frage('b', 2), antwort('m2', 3)]
   l.zeilen(jsonl([...verlauf, antwort('m3', 4)]))
@@ -405,7 +407,7 @@ test('K1: Ein später angehängter zweiter Abdruck des Verlaufs zählt nicht noc
   expect(Math.abs(summe(w.bilanz().normal) - 100) < 1e-6).toBe(true)
 })
 
-test('K9: Warmhalten zählt Nachrichten, nicht Antworten', () => {
+test('Warmhalten zählt Nachrichten, nicht Antworten', () => {
   const l = new Leser()
   l.zeilen(jsonl([
     { ...frage('⟳ Warmhalten 1/8 (automatisch): Ich überlege noch.', 0) },
@@ -414,7 +416,7 @@ test('K9: Warmhalten zählt Nachrichten, nicht Antworten', () => {
   expect(l.bilanz().pingAnzahl).toBe(1)
 })
 
-test('K2: Eine Zeile über 1 MiB hält das Lesen nicht an', async ($, on) => {
+test('Eine Zeile über 1 MiB hält das Lesen nicht an', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   mock.store(on)
@@ -441,7 +443,7 @@ test('K2: Eine Zeile über 1 MiB hält das Lesen nicht an', async ($, on) => {
   await leiste.unmount()
 })
 
-test('K4: /clear nimmt die alten Kosten immer mit, auch wenn danach mehr anfällt', async ($, on) => {
+test('/clear nimmt die alten Kosten immer mit, auch wenn danach mehr anfällt', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   mock.store(on)
@@ -468,7 +470,7 @@ test('K4: /clear nimmt die alten Kosten immer mit, auch wenn danach mehr anfäll
   await leiste.unmount()
 })
 
-test('K3: Nach einem Chatwechsel feuert der Zeitplan des alten Chats nicht mehr', async ($, on) => {
+test('Nach einem Chatwechsel feuert der Zeitplan des alten Chats nicht mehr', async ($, on) => {
   const uhr = welt(on, 1_000_000, 6)
   const gesendet: string[] = []
   on('prompt.submit', (_, e) => {
@@ -488,7 +490,7 @@ test('K3: Nach einem Chatwechsel feuert der Zeitplan des alten Chats nicht mehr'
   await fenster.unmount()
 })
 
-test('K6: Ist der Speicher voll, räumt das Plugin vor dem Schreiben auf', async ($, on) => {
+test('Ist der Speicher voll, räumt das Plugin vor dem Schreiben auf', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   const daten = new Map<string, unknown>()
@@ -568,9 +570,9 @@ test('Nach /clear gilt die Restzeit des alten Chats nicht mehr, und es wird nich
   await fenster.unmount()
 })
 
-// ---- 0.7.1: Funde der dritten Prüfung ----
+// ---- Abzweige, Herkunft, frischer Cache-Stand, /clear und /resume ----
 
-test('P4: Ein Seiten-Chat zählt die kopierten Antworten seines Ursprungs nicht', () => {
+test('Ein Seiten-Chat zählt die kopierten Antworten seines Ursprungs nicht', () => {
   const l = new Leser()
   l.eigeneId = 'neu'
   l.zeilen(jsonl([
@@ -584,7 +586,7 @@ test('P4: Ein Seiten-Chat zählt die kopierten Antworten seines Ursprungs nicht'
   expect(Math.abs(summe(a.bilanz().normal) - 20) < 1e-6).toBe(true)
 })
 
-test('P5: Eine selbst getippte Nachricht mit dem Zeichen ist kein Warmhalten', () => {
+test('Eine selbst getippte Nachricht mit dem Zeichen ist kein Warmhalten', () => {
   const l = new Leser()
   l.zeilen(jsonl([
     { ...frage('⟳ Warmhalten 2/8 kam zu früh', 0), origin: { kind: 'human' } },
@@ -600,7 +602,7 @@ test('Haiku 5.5: Neuaufbau über 100.000 Tokens zum fünffachen Preis', () => {
   expect(Math.abs(gross.neu / klein.neu - 10) < 1e-9).toBe(true)
 })
 
-test('P3: Ist der Cache laut App inzwischen kalt, geht keine Warmhalte-Nachricht raus', async ($, on) => {
+test('Ist der Cache laut App inzwischen kalt, geht keine Warmhalte-Nachricht raus', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   mock.store(on)
@@ -632,7 +634,7 @@ test('P3: Ist der Cache laut App inzwischen kalt, geht keine Warmhalte-Nachricht
   await fenster.unmount()
 })
 
-test('P2: Ein /clear-Übertrag landet nicht in einem per /resume geöffneten anderen Chat', async ($, on) => {
+test('Ein /clear-Übertrag landet nicht in einem per /resume geöffneten anderen Chat', async ($, on) => {
   const jetzt = 1_000_000
   const uhr = mock.clock(on, { now: jetzt })
   mock.store(on)
@@ -663,4 +665,51 @@ test('P2: Ein /clear-Übertrag landet nicht in einem per /resume geöffneten and
   const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
   expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 0,50 \$/)
   await leiste.unmount()
+})
+
+test('Nach /clear ohne bekanntes neues Protokoll zählt der alte Chat nicht doppelt', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let usd: number | undefined
+  let pfad: string | undefined = '/t/a.jsonl'
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: usd === undefined ? undefined : { usd } } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: pfad } }) as never)
+  // Der alte Chat: eine Antwort für 20 $ (1 Mio. Ausgabe-Tokens Opus 5.5).
+  const alt = new TextEncoder().encode(jsonl([antwort('m1', 1)]))
+  on('fs.stat', () => ({ value: { kind: 'file', size: pfad === '/t/a.jsonl' ? alt.length : 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    return { value: pfad === '/t/a.jsonl' ? new TextDecoder().decode(alt.slice(off)) : '' } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  await $.session.end({ reason: 'clear', sessionId: 'a', resume: {} } as never)
+  pfad = undefined
+  usd = 0
+  await uhr.advance(6000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 20,00 \$/)
+  await leiste.unmount()
+})
+
+test('Nach „Aus“ geht keine Warmhalte-Nachricht mehr raus', async ($, on) => {
+  const uhr = welt(on, 1_000_000, 6)
+  const gesendet: string[] = []
+  on('prompt.submit', (_, e) => {
+    gesendet.push(e.text)
+    return { text: e.text } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const fenster = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  await fenster.press({ key: 'halten-an' })
+  await fenster.press({ key: 'halten-aus' })
+  await uhr.advance(2 * MIN)
+  expect(gesendet.length).toBe(0)
+  await fenster.unmount()
 })

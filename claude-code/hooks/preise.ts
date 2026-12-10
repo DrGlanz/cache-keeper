@@ -3,7 +3,7 @@ import type { Posten } from '../types'
 /** Listenpreise in US-Dollar je Million Tokens (Stand 03.11.2026). */
 type Preis = { ein: number; aus: number; lesen: number }
 
-// Laengere Kennungen zuerst: Es zaehlt der erste passende Anfang.
+// Längere Kennungen zuerst: Es zählt der erste passende Anfang.
 const PREISE: [string, Preis][] = [
   ['claude-fable-5-2', { ein: 8, aus: 40, lesen: 0.2 }],
   ['claude-mythos-5-2', { ein: 8, aus: 40, lesen: 0.2 }],
@@ -13,7 +13,7 @@ const PREISE: [string, Preis][] = [
   ['claude-mythos-5', { ein: 10, aus: 50, lesen: 1 }],
   ['claude-opus-5-5', { ein: 4, aus: 20, lesen: 0.2 }],
   ['claude-opus-5', { ein: 5, aus: 25, lesen: 0.5 }],
-  // Opus 4 und 4.1 (abgekuendigt) kosteten noch 15/75.
+  // Opus 4 und 4.1 (abgekündigt) kosteten noch 15/75.
   ['claude-opus-4-1', { ein: 15, aus: 75, lesen: 1.5 }],
   ['claude-opus-4-2025', { ein: 15, aus: 75, lesen: 1.5 }],
   ['claude-opus-4', { ein: 5, aus: 25, lesen: 0.5 }],
@@ -28,7 +28,7 @@ const PREISE: [string, Preis][] = [
   ['claude-3', { ein: 3, aus: 15, lesen: 0.3 }],
 ]
 
-// Haiku 5.5 kostet bei Anfragen ueber 100.000 Tokens das Fuenffache.
+// Haiku 5.5 kostet bei Anfragen über 100.000 Tokens das Fünffache.
 const HAIKU_55_GROSS: Preis = { ein: 0.5, aus: 2.5, lesen: 0.05 }
 
 const ERSATZ: Preis = { ein: 4, aus: 20, lesen: 0.2 } // Opus 5.5
@@ -41,7 +41,7 @@ export function preisFuer(modell: string | undefined): { preis: Preis; bekannt: 
   return { preis: ERSATZ, bekannt: false }
 }
 
-/** Faktor fuers Cache-Schreiben gegenueber dem Eingabepreis. */
+/** Faktor fürs Cache-Schreiben gegenüber dem Eingabepreis. */
 export const SCHREIB_FAKTOR = { '5m': 1.25, '1h': 2 } as const
 
 export type Nutzung = {
@@ -80,7 +80,7 @@ export function kosten(modell: string | undefined, u: Nutzung): Posten {
 /** Kennzeichen am Anfang jeder Warmhalte-Nachricht. */
 export const MARKE = '⟳ Warmhalten'
 
-/** UTF-8-Laenge einer Zeichenkette in Bytes. */
+/** UTF-8-Länge einer Zeichenkette in Bytes. */
 export function utf8Laenge(s: string): number {
   let n = 0
   for (let i = 0; i < s.length; i++) {
@@ -294,7 +294,7 @@ function minus(p: Posten): Posten {
   return { ein: -p.ein, aus: -p.aus, lesen: -p.lesen, schreiben: -p.schreiben }
 }
 
-/** Kosten des Neuaufbaus und des Lesens fuer eine Cache-Groesse. */
+/** Kosten des Neuaufbaus und des Lesens für eine Cache-Größe. */
 export function neuaufbau(tokens: number, modell: string | undefined, ttl: '5m' | '1h') {
   let { preis } = preisFuer(modell)
   if ((modell ?? '').includes('claude-haiku-5-5') && tokens > 100_000) preis = HAIKU_55_GROSS

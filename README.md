@@ -17,11 +17,11 @@ Ist das Fenster schmal, wird die Zeile hinten abgeschnitten; der Knopf **Details
 ## Warmhalten
 
 Im Seitenfenster unter **Warmhalten** auf **An** klicken (oder `/cache warm an` eingeben).
-Dann schickt das Plugin 5 Minuten vor Ablauf des Caches eine kurze, gekennzeichnete Nachricht in den Chat, zum Beispiel:
+Dann schickt das Plugin kurz vor Ablauf des Caches (beim 1-Stunden-Cache 5 Minuten vorher, beim 5-Minuten-Cache 1 Minute vorher) eine kurze, gekennzeichnete Nachricht in den Chat, zum Beispiel:
 
 > ⟳ Warmhalten 2/8 (automatisch): Ich überlege noch. Keine Aktion nötig, antworte in einem Satz.
 
-Claude antwortet in einem Satz, der Cache bleibt eine weitere Stunde warm.
+Claude antwortet in einem Satz, und der Cache hält wieder seine volle Laufzeit.
 
 - Höchstens **8 Nachrichten** hintereinander. Schreibst du selbst etwas, beginnt die Zählung von vorn.
 - Arbeitet Claude gerade, wartet das Plugin, bis es fertig ist.
@@ -30,7 +30,7 @@ Claude antwortet in einem Satz, der Cache bleibt eine weitere Stunde warm.
 
 ## Gut zu wissen
 
-- Die Summe ist dieselbe Zahl, die Claude Code selbst führt (wie `/cost`): mit Zusammenfassungen des Verlaufs, Hintergrundanfragen und bei fortgesetzten oder abgespaltenen Sitzungen auch den Kosten der Vorgänger-Sitzung. Die Aufschlüsselung (Hauptchat, Warmhalten, Subagenten) kommt aus den Protokollen; was dort fehlt, steht als eigene Zeile darunter. Nach `/clear` zählt die Summe weiter, die Kosten davor stehen als „Vor /clear“.
+- Die Summe folgt der Zahl, die Claude Code selbst führt (wie `/cost`): mit Zusammenfassungen des Verlaufs, Hintergrundanfragen und bei fortgesetzten oder abgespaltenen Sitzungen auch den Kosten der Vorgänger-Sitzung. Ergeben die Protokolle mehr, gilt dieser höhere Wert. Die Aufschlüsselung (Hauptchat, Warmhalten, Subagenten) kommt aus den Protokollen; was dort fehlt, steht als eigene Zeile darunter. Nach `/clear` zählt die Summe weiter, die Kosten davor stehen als „Vor /clear“.
 - Alle Beträge sind **Schätzungen** zu Listenpreisen, keine Rechnung. Bei einem Abo ist es das API-Gegenstück, nicht das, was du zahlst.
 - Bekannt sind alle aktuellen Claude-Modelle (Fable, Mythos, Opus, Sonnet, Haiku) samt Schnellmodus und Haiku-Aufpreis über 100.000 Tokens. Ein neues, noch unbekanntes Modell wird wie Opus 5.5 gerechnet; die Zeile zeigt dann ein ⚠, das Seitenfenster nennt das Modell.
 - Die Desktop-App beendet ruhende Sitzungen gelegentlich und startet sie neu (z. B. bei einem Update). Bis zur nächsten Antwort meldet sie dann keinen Cache-Stand. Das Plugin schätzt die Restzeit in dieser Zeit aus der letzten Antwort im Protokoll; im Seitenfenster steht dann „aus Protokoll geschätzt“. Warmhalten und Zähler bleiben über den Neustart erhalten. Solange eine Sitzung nicht läuft, kann das Plugin aber weder etwas anzeigen noch Nachrichten senden.
@@ -74,6 +74,5 @@ Claude Code zeigt vor der Installation einen Hinweis, dass ein Plugin eigenen Co
 - `.claude-plugin/marketplace.json`: der Katalog, über den Claude Code das Plugin findet.
 
 ## Lizenz
-
 
 MIT, siehe `LICENSE`.

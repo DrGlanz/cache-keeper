@@ -8,11 +8,11 @@ export type CacheStand = {
   isWarm: boolean
   recacheTokens?: number
   lastMissCauses?: string[]
-  /** Aus dem Protokoll geschaetzt, weil die App (z. B. nach einem Neustart) nichts meldet. */
+  /** Aus dem Protokoll geschätzt, weil die App (z. B. nach einem Neustart) nichts meldet. */
   geschaetzt?: boolean
 }
 
-/** Schalter und Zaehler fuers Warmhalten. */
+/** Schalter und Zähler fürs Warmhalten. */
 export type Halten = { an: boolean; anzahl: number; letzteAt?: number }
 
 /** Kosten der Sitzung zu API-Listenpreisen. */

@@ -1,5 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren, SessionPromptCache, Timer } from 'claude-code'
+import type {
+  Elements, EngineInterface, Register, RenderChildren, RenderSurface, SessionPromptCache, Timer,
+} from 'claude-code'
 
 import type { Bericht, CacheStand, Halten } from '../types'
 import {
@@ -9,7 +11,6 @@ import type { LeserStand, Spur } from './preise'
 
 type $ = EngineInterface
 
-const P = 'cache-keeper'
 const PANE = 'cache-keeper'
 const MAX = 8
 const STUECK = 1024 * 1024
@@ -46,22 +47,25 @@ let nochmal = false
 let ohnePfad = 0
 let stelle = ''
 
-async function schritt(_$: $, s: string) {
+function schritt(s: string) {
   stelle = s
 }
 let hauptTurns = 0
-let besetztVersuche = 0
+/** Wann zuletzt ein Turn des Hauptchats begann. */
+let turnSeit = 0
+/** So lange gilt ein begonnener Turn höchstens als laufend (falls sein Ende nie gemeldet wurde). */
+const TURN_MAX = 30 * 60_000
+let startVersuche = 0
+let letztesSpeichern = 0
 
 // Cache-Stand und Warmhalten bleiben mit der Unterhaltung gespeichert: Beendet
 // die App eine ruhende Sitzung und startet sie neu, kommen sie zurück.
-// Die App verlangt dafür ausgeschriebene Aufrufe von $.state.set.
 async function merkeCache($: $, v: CacheStand | null) {
   await $.state.set({ plugin: 'cache-keeper', key: 'cache' }, { shape: 'cache-1', value: v }, { lasts: 'transcript' })
 }
+/** Ändert den Warmhalte-Zustand ohne verlorene Änderungen (update schreibt mit Versionsprüfung). */
 async function merkeHalten($: $, aendern: (h: Halten) => Halten) {
-  const v = aendern(await read($, halten))
-  await $.state.set({ plugin: 'cache-keeper', key: 'halten' }, { shape: 'halten-1', value: v }, { lasts: 'transcript' })
-  return v
+  return update($, halten, aendern, { lasts: 'transcript' })
 }
 
 /** Cache-Stand aus dem Protokoll, wenn die App selbst (noch) nichts meldet. */
@@ -240,12 +244,14 @@ async function aufraeumen($: $, index: Record<string, number>, behalten: number,
     // Sitzungen gleichzeitig schrieben), als älteste aufnehmen.
     indexAbgeglichen = true
     for (const k of await $.store.keys()) {
-      if (k.startsWith('lesen:') && !(k.slice(6) in index)) index[k.slice(6)] = 0
+      const id = k.startsWith('lesen:') ? k.slice(6) : k.startsWith('vorClear:') ? k.slice(9) : undefined
+      if (id !== undefined && !(id in index)) index[id] = 0
     }
   }
   const alle = Object.entries(index).filter(([k]) => k !== ausser).sort((x, y) => y[1] - x[1])
   for (const [alt] of alle.slice(Math.max(0, behalten - 1))) {
     try { await $.store.delete(`lesen:${alt}`) } catch {}
+    try { await $.store.delete(`vorClear:${alt}`) } catch {}
     delete index[alt]
   }
 }
@@ -274,6 +280,7 @@ async function lesestandSpeichern($: $, pfad: string) {
       await $.store.set(merkSchluessel(pfad), g)
     }
     await $.store.set('lesen-index', index)
+    letztesSpeichern = g.at
   } catch {
     // Speichern ist nur eine Abkürzung für den nächsten Start.
   }
@@ -357,12 +364,18 @@ async function zaehlen($: $) {
   nochmal = false
   pulsAt = await $.clock.now()
   try {
-    await schritt($, 'Protokoll suchen')
+    schritt('Protokoll suchen')
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) {
       // Direkt nach dem Start kennt die App das Protokoll manchmal noch nicht;
       // manche Sitzungen führen keins. Die Summe kennt die App trotzdem.
       if (!haupt) haupt = new Leser()
+      if (ausstehendClear) {
+        // Nach /clear: Der alte Chat steckt schon in „Vor /clear“ und darf
+        // nicht noch einmal als laufender Chat zählen.
+        haupt = new Leser()
+        agenten.clear()
+      }
       await berichten($, '', false)
       if (++ohnePfad <= 12) nochmal = true
       return
@@ -391,7 +404,7 @@ async function zaehlen($: $) {
       hauptPfad = transcriptPath
       agenten.clear()
       // Gemerkten Lesestand übernehmen: Dann ist nur Neues nachzulesen.
-      await schritt($, 'Lesestand laden')
+      schritt('Lesestand laden')
       const g = await lesestandLaden($, transcriptPath)
       haupt = hauptLeser(transcriptPath, g?.haupt)
       for (const [datei, a] of Object.entries(g?.agenten ?? {})) {
@@ -400,7 +413,7 @@ async function zaehlen($: $) {
       if (!g) {
         // Zum ersten Mal: Restzeit und Summe sofort aus dem Ende des Protokolls
         // und von Claude Code, die Aufschlüsselung danach im Hintergrund.
-        await schritt($, 'Ende des Protokolls lesen')
+        schritt('Ende des Protokolls lesen')
         try { await spurUebernehmen($, (await endeLesen($, transcriptPath)).spur) } catch {}
       } else {
         await spurUebernehmen($, haupt.spur)
@@ -420,9 +433,9 @@ async function zaehlen($: $) {
       await lesestandSpeichern($, transcriptPath)
     }
     if (meinLauf !== lauf) return
-    await schritt($, 'Summe berechnen')
+    schritt('Summe berechnen')
     await berichten($, transcriptPath, true)
-    await schritt($, 'Hauptprotokoll lesen')
+    schritt('Hauptprotokoll lesen')
 
     const leser = haupt
     if (!(await nachlesen($, transcriptPath, leser, zwischendurch, meinLauf))) {
@@ -458,9 +471,11 @@ async function zaehlen($: $) {
     }
 
     if (meinLauf !== lauf) return
-    await schritt($, 'Abschluss')
+    schritt('Abschluss')
     await berichten($, transcriptPath, false)
-    await lesestandSpeichern($, transcriptPath)
+    // Der Speicher ist eine Datei für alle Sitzungen: höchstens einmal je
+    // Minute schreiben (große Lesevorgänge speichern zwischendurch ohnehin).
+    if ((await $.clock.now()) - letztesSpeichern >= 60_000) await lesestandSpeichern($, transcriptPath)
     try { await update($, diagnose, () => '') } catch {}
   } catch (fehler) {
     if (meinLauf !== lauf) return // von einem neueren Lauf abgelöst
@@ -481,18 +496,14 @@ function spaeterZaehlen($: $, ms = 1500) {
   zaehlenTimer = $.clock.after(ms, () => void zaehlen($))
 }
 
-// VORUEBERGEHEND ZUM TESTEN: Nachricht schon nach 10 min Stille statt kurz
-// vor Ablauf. Fuer den Normalbetrieb auf null setzen.
-const TEST_STILLE_MS: number | null = null
+/** Vorlauf vor dem Ablauf: 5 min beim 1-Stunden-, 1 min beim 5-Minuten-Cache. */
+function vorlauf(ttl: '5m' | '1h') {
+  return ttl === '1h' ? 5 * 60_000 : 60_000
+}
 
-/** Wann die naechste Warmhalte-Nachricht gesendet wird. */
+/** Wann die nächste Warmhalte-Nachricht gesendet wird. */
 function sendezeit(c: CacheStand): number {
-  const ablauf = c.expiresAt ?? 0
-  const ttlMs = c.ttl === '1h' ? 60 * 60_000 : 5 * 60_000
-  const vorlauf = c.ttl === '1h' ? 5 * 60_000 : 60_000
-  const normal = ablauf - vorlauf
-  if (TEST_STILLE_MS === null) return normal
-  return Math.min(normal, ablauf - ttlMs + TEST_STILLE_MS)
+  return (c.expiresAt ?? 0) - vorlauf(c.ttl)
 }
 
 /** Mindestabstand zwischen zwei Warmhalte-Nachrichten. */
@@ -507,12 +518,11 @@ function stelleZeitgeber($: $, nr: number, ms: number) {
   haltenTimer = $.clock.after(ms, () => void feuern($, nr))
 }
 
-/** Stellt den Zeitgeber fuer die naechste Warmhalte-Nachricht. */
+/** Stellt den Zeitgeber für die nächste Warmhalte-Nachricht. */
 async function scharfStellen($: $) {
   const nr = ++planNr
   haltenTimer?.cancel()
   haltenTimer = undefined
-  besetztVersuche = 0
   const hl = await read($, halten)
   const c = await read($, cache)
   if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
@@ -535,11 +545,11 @@ async function feuernUngesichert($: $, nr: number) {
   if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
   const nun = await $.clock.now()
   if (nun >= c.expiresAt) return // schon kalt: Senden lohnt nicht mehr
-  if (hauptTurns > 0 && besetztVersuche < 20) {
-    // Claude arbeitet gerade: in 30 s erneut pruefen (hoechstens 10 min lang,
-    // falls ein Arbeitsende nicht gemeldet wurde). Nach dem Turn plant
-    // turn.complete bzw. session.measure ohnehin neu.
-    besetztVersuche++
+  // Ein Turn, dessen Ende seit TURN_MAX nicht gemeldet wurde, gilt als beendet.
+  if (hauptTurns > 0 && nun - turnSeit > TURN_MAX) hauptTurns = 0
+  if (hauptTurns > 0) {
+    // Claude arbeitet gerade (und hält den Cache damit selbst warm): in 30 s
+    // erneut prüfen. Nach dem Turn plant turn.complete ohnehin neu.
     stelleZeitgeber($, nr, 30_000)
     return
   }
@@ -565,11 +575,11 @@ async function feuernUngesichert($: $, nr: number) {
   if (nr !== planNr) return
   planNr++ // diese Planung ist verbraucht; die nächste stellt turn.complete
   haltenTimer = undefined
-  besetztVersuche = 0
-  hauptTurns = 0
   const n = hl.anzahl + 1
   const satz = TEXTE[(n - 1) % TEXTE.length]
-  await merkeHalten($, x => ({ ...x, anzahl: n, letzteAt: nun }))
+  // Frisch gegen den Schalter prüfen: Wurde gerade „Aus“ gedrückt, nichts senden.
+  const neu = await merkeHalten($, x => (x.an ? { ...x, anzahl: n, letzteAt: nun } : x))
+  if (!neu.an) return
   $.ui.toast(`⟳ Cache wird aufgefrischt (${n}/${MAX})`)
   try {
     await $.prompt.submit({
@@ -601,13 +611,10 @@ async function starten($: $) {
   gestartet = true
   try {
     if (!tickt) {
-      const tick = async () => {
-        try {
-          const t = await $.clock.now()
-          await update($, jetzt, () => t)
-        } catch {}
-      }
-      await tick()
+      try {
+        const t = await $.clock.now()
+        await update($, jetzt, () => t)
+      } catch {}
       taktStellen($)
       tickt = true
     }
@@ -627,8 +634,6 @@ async function starten($: $) {
   void zaehlen($)
 }
 
-let startVersuche = 0
-
 async function paneOeffnen($: $) {
   await $.ui.open({ id: PANE, title: 'Cache & Kosten' })
 }
@@ -642,7 +647,7 @@ async function umschalten($: $, an?: boolean) {
 
 const HEX: Record<string, string> = { success: '#2f8f5b', warning: '#c48a12', error: '#c0392b' }
 
-/** Countdown-Ring als SVG (nur Oberflaechen mit Vektorgrafik). */
+/** Countdown-Ring als SVG (nur Oberflächen mit Vektorgrafik). */
 function ringSvg(anteil: number, farbe: string): string {
   const u = 2 * Math.PI * 27
   const bogen = anteil > 0.005
@@ -657,7 +662,10 @@ function farbeFuer(c: CacheStand | null, nun: number) {
 }
 
 /** Die Leiste über dem Eingabefeld. */
-async function leiste($: $, Box: any, Text: any, Button: any) {
+/** Die Elemente, die eine Oberfläche zum Zeichnen bereitstellt. */
+type Elemente = Elements[RenderSurface]
+
+async function leiste($: $, Box: Elemente['Box'], Text: Elemente['Text'], Button: Elemente['Button']) {
   const nun = await read($, jetzt)
   const c = await read($, cache)
   const b = await read($, bericht)
@@ -691,6 +699,10 @@ async function leiste($: $, Box: any, Text: any, Button: any) {
 
 export const register: Register = on => {
   on('session.end', async ($, e, next) => {
+    // Lesestand für den nächsten Start sichern (sonst höchstens minütlich).
+    try {
+      if (haupt && hauptPfad) await lesestandSpeichern($, hauptPfad)
+    } catch {}
     // Ein laufender Zähllauf gehört zum alten Chat: ablösen, damit er nichts
     // mehr in Anzeige oder Summe schreibt.
     lauf++
@@ -710,7 +722,6 @@ export const register: Register = on => {
     haltenTimer?.cancel()
     haltenTimer = undefined
     hauptTurns = 0
-    besetztVersuche = 0
     return next(e)
   })
 
@@ -751,7 +762,10 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (!e.agentId) hauptTurns++
+    if (!e.agentId) {
+      hauptTurns++
+      turnSeit = await $.clock.now()
+    }
     return next(e)
   })
 
@@ -769,7 +783,7 @@ export const register: Register = on => {
     return r
   })
 
-  // Schreibt der Mensch selbst, beginnt die Zaehlung von vorn: am Eingabefeld
+  // Schreibt der Mensch selbst, beginnt die Zählung von vorn: am Eingabefeld
   // (composer), in der Desktop-App (sdk) oder vom Handy (bridge).
   on('prompt.submit', async ($, e, next) => {
     const k = e.origin.kind
@@ -780,7 +794,7 @@ export const register: Register = on => {
       }
     }
     return next(e)
- }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'cache' }, async ($, e) => {
     const a = e.args.trim().toLowerCase()
@@ -795,7 +809,6 @@ export const register: Register = on => {
     await paneOeffnen($)
     return { text: 'Fenster „Cache & Kosten“ geöffnet. Warmhalten: /cache warm an | aus' }
   })
-
 
   // Leiste: eine einzige Zeile. Links die Kurzinfo, die bei Platzmangel hinten
   // abgeschnitten wird; rechts immer der Details-Knopf. Nie ein Umbruch.
@@ -921,7 +934,7 @@ export const register: Register = on => {
               ? `Nächste Nachricht um ${uhrzeit(naechste)}, falls du bis dahin nichts schreibst.`
               : hl.an && hl.anzahl >= MAX
                 ? 'Obergrenze erreicht. Schreibst du selbst, beginnt die Zählung neu.'
-                : `Schickt 5 min vor Ablauf eine kurze Nachricht, höchstens ${MAX}×, je ≈ ${nb ? dollar(nb.auffrischen) : 'ein paar Cent'}.`}
+                : `Schickt ${vorlauf(c?.ttl ?? '1h') / 60_000} min vor Ablauf eine kurze Nachricht, höchstens ${MAX}×, je ≈ ${nb ? dollar(nb.auffrischen) : 'ein paar Cent'}.`}
           </Text>,
         )}
 

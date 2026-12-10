@@ -1,7 +1,7 @@
 {
   "name": "cache-keeper",
-  "version": "0.7.1",
-  "description": "Zeigt Restzeit des Prompt-Caches, Sitzungskosten zu API-Preisen (mit Subagenten) und haelt den Cache auf Wunsch bis zu 8x warm.",
+  "version": "0.7.2",
+  "description": "Zeigt Restzeit des Prompt-Caches, Sitzungskosten zu API-Preisen (mit Subagenten) und hält den Cache auf Wunsch bis zu 8-mal warm.",
   "license": "MIT",
   "types": "./types/index.d.ts",
   "author": {
