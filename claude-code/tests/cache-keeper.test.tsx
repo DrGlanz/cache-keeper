@@ -312,3 +312,28 @@ test('Nach einem Neustart liest das Plugin nur Neues, nicht das ganze Protokoll'
   expect(await fenster.find({ type: 'Text', text: /im Hintergrund berechnet/ })).toBeUndefined()
   await fenster.unmount()
 })
+
+test('Kennt die App das Protokoll beim Start noch nicht, holt das Plugin es kurz danach nach', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 3 } } }) as never)
+  let bereit = false
+  on('session.info', () => ({ value: { transcriptPath: bereit ? '/t/s.jsonl' : undefined } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(PROTOKOLL).length, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(1000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).not.toMatch(/Sitzung/)
+  bereit = true
+  await uhr.advance(6000)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 3,00 \$/)
+  await leiste.unmount()
+})

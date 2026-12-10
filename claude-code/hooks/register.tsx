@@ -242,7 +242,11 @@ async function zaehlen($: $) {
   nochmal = false
   try {
     const { transcriptPath } = await $.session.info()
-    if (!transcriptPath) return
+    if (!transcriptPath) {
+      // Direkt nach dem Start kennt die App das Protokoll manchmal noch nicht.
+      nochmal = true
+      return
+    }
     if (!haupt || hauptPfad !== transcriptPath) {
       if (haupt && clearGemeldet) {
         // /clear: die Kosten bis hier bleiben in der Summe (nur die Aufschlüsselung
@@ -310,10 +314,12 @@ async function zaehlen($: $) {
     await berichten($, transcriptPath, false)
     await lesestandSpeichern($, transcriptPath)
   } catch {
-    // Datei gerade nicht lesbar: beim naechsten Anlass erneut versuchen.
+    // App noch nicht bereit oder Datei gerade nicht lesbar: gleich erneut versuchen,
+    // nicht erst beim nächsten Anlass (der nach einem Neustart lange ausbleiben kann).
+    nochmal = true
   } finally {
     laeuftZaehlen = false
-    if (nochmal) spaeterZaehlen($)
+    if (nochmal) spaeterZaehlen($, 5000)
   }
 }
 
