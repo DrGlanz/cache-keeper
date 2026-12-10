@@ -34,6 +34,7 @@ Claude antwortet in einem Satz, der Cache bleibt eine weitere Stunde warm.
 - Alle Beträge sind **Schätzungen** zu Listenpreisen, keine Rechnung. Bei einem Abo ist es das API-Gegenstück, nicht das, was du zahlst.
 - Bekannt sind alle aktuellen Claude-Modelle (Fable, Mythos, Opus, Sonnet, Haiku) samt Schnellmodus und Haiku-Aufpreis über 100.000 Tokens. Ein neues, noch unbekanntes Modell wird wie Opus 5.5 gerechnet; die Zeile zeigt dann ein ⚠, das Seitenfenster nennt das Modell.
 - Die Desktop-App beendet ruhende Sitzungen gelegentlich und startet sie neu (z. B. bei einem Update). Bis zur nächsten Antwort meldet sie dann keinen Cache-Stand. Das Plugin schätzt die Restzeit in dieser Zeit aus der letzten Antwort im Protokoll; im Seitenfenster steht dann „aus Protokoll geschätzt“. Warmhalten und Zähler bleiben über den Neustart erhalten. Solange eine Sitzung nicht läuft, kann das Plugin aber weder etwas anzeigen noch Nachrichten senden.
+- Beim ersten Start in einem großen Chat liest das Plugin dessen Protokolle einmal gedrosselt im Hintergrund; die Summe steht sofort, die Aufschlüsselung im Seitenfenster folgt. Danach merkt es sich den Lesestand und liest nur noch Neues.
 - Das Plugin liest nur die Protokolldateien der laufenden Sitzung. Es sendet nichts ins Netz außer den Warmhalte-Nachrichten in deinen eigenen Chat.
 
 ## Installieren

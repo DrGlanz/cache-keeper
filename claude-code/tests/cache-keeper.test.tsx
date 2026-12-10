@@ -280,3 +280,35 @@ test('Ist die App beim Start noch nicht bereit, erscheint die Leiste trotzdem', 
   expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/^●  Cache/)
   await leiste.unmount()
 })
+
+test('Nach einem Neustart liest das Plugin nur Neues, nicht das ganze Protokoll', async ($, on) => {
+  const jetzt = 1_000_000
+  const vorher = new Leser()
+  vorher.zeilen(PROTOKOLL)
+  vorher.offset = new TextEncoder().encode(PROTOKOLL).length
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on, { 'lesen:/t/s.jsonl': { at: 0, haupt: vorher.stand(), agenten: {} } })
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [],
+    promptCache: { isWarm: true, ttl: '1h', expiresAt: jetzt + 47 * MIN, recacheTokens: 135000 } } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } }) as never)
+  const groesse = new TextEncoder().encode(PROTOKOLL).length
+  on('fs.stat', () => ({ value: { kind: 'file', size: groesse, mtimeMs: 0, isLink: false } }) as never)
+  const gelesenAb: number[] = []
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    gelesenAb.push(off)
+    return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  // Alles schon gelesen: keine einzige Leseanfrage nötig.
+  expect(gelesenAb.length).toBe(0)
+  const fenster = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  expect(await fenster.find({ type: 'Text', text: 'Warmhalten (1×)' })).toBeDefined()
+  expect(await fenster.find({ type: 'Text', text: /im Hintergrund berechnet/ })).toBeUndefined()
+  await fenster.unmount()
+})

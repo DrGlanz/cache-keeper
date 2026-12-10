@@ -5,19 +5,19 @@ import type { Bericht, CacheStand, Halten } from '../types'
 import {
   Leser, MARKE, addiere, dauer, dollar, leer, neuaufbau, summe, tausender, utf8Laenge, uhrzeit,
 } from './preise'
-import type { Spur } from './preise'
+import type { LeserStand, Spur } from './preise'
 
 type $ = EngineInterface
 
 const P = 'cache-keeper'
 const PANE = 'cache-keeper'
 const MAX = 8
-const STUECK = 4 * 1024 * 1024 - 1024
+const STUECK = 1024 * 1024
 
 const jetzt = atom({ plugin: 'cache-keeper', key: 'jetzt' } as const, 0)
 const cache = atom({ plugin: 'cache-keeper', key: 'cache' } as const, null, { shape: 'cache-1' })
 const halten = atom({ plugin: 'cache-keeper', key: 'halten' } as const, { an: false, anzahl: 0 } as Halten, { shape: 'halten-1' })
-const bericht = atom({ plugin: 'cache-keeper', key: 'bericht' } as const, null, { shape: 'bericht-3' })
+const bericht = atom({ plugin: 'cache-keeper', key: 'bericht' } as const, null, { shape: 'bericht-4' })
 
 const TEXTE = [
   'Ich überlege noch, bin gleich zurück.',
@@ -41,6 +41,7 @@ const agenten = new Map<string, { leser: Leser; name: string }>()
 let zaehlenTimer: Timer | undefined
 let haltenTimer: Timer | undefined
 let laeuftZaehlen = false
+let nochmal = false
 let hauptTurns = 0
 let besetztVersuche = 0
 
@@ -81,10 +82,32 @@ function stand(pc: SessionPromptCache | undefined): CacheStand | null {
   }
 }
 
-/** Liest neue Zeilen einer Protokolldatei ab dem gemerkten Versatz. */
-async function nachlesen($: $, pfad: string, leser: Leser) {
+/** Gemerkter Lesestand einer Unterhaltung, damit ein Neustart nicht alles neu liest. */
+type Gemerkt = {
+  at: number
+  haupt: LeserStand
+  agenten: Record<string, { name: string; stand: LeserStand }>
+}
+
+/** So viele Unterhaltungen behält das Plugin den Lesestand. */
+const MERKEN_MAX = 30
+/** Pause zwischen zwei Stücken, solange viel nachzulesen ist (schont den Rechner). */
+const PAUSE_MS = 40
+/** Beim Nachlesen alle so viele Stücke speichern und die Anzeige auffrischen. */
+const ZWISCHENSTAND_ALLE = 32
+
+function warten($: $, ms: number) {
+  return new Promise<void>(fertig => { $.clock.after(ms, () => fertig()) })
+}
+
+/**
+ * Liest neue Zeilen einer Protokolldatei ab dem gemerkten Versatz. Liefert
+ * false, wenn die Datei kürzer geworden ist (dann von vorn lesen).
+ */
+async function nachlesen($: $, pfad: string, leser: Leser, zwischendurch?: () => Promise<void>) {
   const { size } = await $.fs.stat(pfad)
-  if (size < leser.offset) leser.offset = 0
+  if (size < leser.offset) return false
+  let stuecke = 0
   while (leser.offset < size) {
     const text = await $.fs.read(pfad, { offset: leser.offset, length: STUECK })
     if (typeof text !== 'string' || text.length === 0) break
@@ -97,12 +120,126 @@ async function nachlesen($: $, pfad: string, leser: Leser) {
     const fertig = text.slice(0, ende + 1)
     leser.zeilen(fertig)
     leser.offset += utf8Laenge(fertig)
+    if (size - leser.offset > STUECK) {
+      // Viel nachzulesen (erster Start eines großen Chats): gedrosselt.
+      stuecke++
+      if (zwischendurch && stuecke % ZWISCHENSTAND_ALLE === 0) await zwischendurch()
+      await warten($, PAUSE_MS)
+    }
+  }
+  return true
+}
+
+/** Liest nur das Ende des Hauptprotokolls: genug für die Restzeit des Caches. */
+async function endeLesen($: $, pfad: string): Promise<Leser> {
+  const l = new Leser()
+  const { size } = await $.fs.stat(pfad)
+  l.offset = Math.max(0, size - STUECK)
+  await nachlesen($, pfad, l)
+  return l
+}
+
+function merkSchluessel(pfad: string) {
+  return `lesen:${pfad}`
+}
+
+async function lesestandLaden($: $, pfad: string): Promise<Gemerkt | undefined> {
+  try {
+    const g = (await $.store.get(merkSchluessel(pfad))) as Gemerkt | undefined
+    return g && g.haupt ? g : undefined
+  } catch {
+    return undefined
   }
 }
 
+async function lesestandSpeichern($: $, pfad: string) {
+  if (!haupt) return
+  try {
+    const g: Gemerkt = { at: await $.clock.now(), haupt: haupt.stand(), agenten: {} }
+    // Bei Subagenten genügt die letzte Antwort einzeln: Ihre Protokolle sind fast immer fertig.
+    for (const [datei, a] of agenten) g.agenten[datei] = { name: a.name, stand: a.leser.stand(1) }
+    await $.store.set(merkSchluessel(pfad), g)
+    // Nur die zuletzt genutzten Unterhaltungen behalten.
+    const index = ((await $.store.get('lesen-index')) ?? {}) as Record<string, number>
+    index[pfad] = g.at
+    const alle = Object.entries(index).sort((x, y) => y[1] - x[1])
+    for (const [alt] of alle.slice(MERKEN_MAX)) {
+      await $.store.delete(merkSchluessel(alt))
+      delete index[alt]
+    }
+    await $.store.set('lesen-index', index)
+  } catch {
+    // Speichern ist nur eine Abkürzung für den nächsten Start.
+  }
+}
+
+/** Restzeit aus dem Protokoll übernehmen, wenn die App nichts (Neueres) meldet. */
+async function spurUebernehmen($: $, s: Spur | undefined) {
+  const geschaetzt = ausSpur(s)
+  if (!geschaetzt) return
+  const c = await read($, cache)
+  if (!c?.expiresAt || c.geschaetzt || geschaetzt.expiresAt! > c.expiresAt + 10 * 60_000) {
+    await merkeCache($, geschaetzt)
+    await scharfStellen($)
+  }
+}
+
+/** Baut den Bericht aus dem bisher Gelesenen und Claude Codes eigener Summe. */
+async function berichten($: $, transcriptPath: string, liest: boolean) {
+  if (!haupt) return
+  const hb = haupt.bilanz()
+  const unbekannt = new Set(hb.unbekannt)
+  const liste: Bericht['agenten'] = []
+  for (const a of agenten.values()) {
+    const b = a.leser.bilanz()
+    for (const m of b.unbekannt) unbekannt.add(m)
+    const usd = summe(addiere(b.normal, b.ping))
+    if (usd > 0) liste.push({ name: a.name, usd })
+  }
+  liste.sort((x, y) => y.usd - x.usd)
+  const agentenUsd = liste.reduce((s, a) => s + a.usd, 0)
+  const protokollUsd = summe(hb.normal) + summe(hb.ping) + agentenUsd
+
+  // Claude Codes eigene Zählung (wie /cost) enthält auch Zusammenfassungen,
+  // Hintergrundanfragen und bei fortgesetzten Sitzungen deren Vorgänger.
+  const engine = (await $.session.usage()).cost?.usd
+  if (ausstehendClear) {
+    // Fängt Claude Code nach /clear bei null an, den alten Stand übernehmen.
+    const neuStart = engine === undefined || ausstehendClear.engine === undefined
+      || engine < ausstehendClear.engine
+    vorClear = neuStart ? ausstehendClear.summe : vorClear
+    ausstehendClear = null
+    await $.store.set(`vorClear:${transcriptPath}`, vorClear)
+  }
+  const basis = Math.max(engine ?? 0, protokollUsd)
+  letzteEngine = engine
+  letzteSumme = vorClear + basis
+  const neu: Bericht = {
+    haupt: hb.normal,
+    ping: hb.ping,
+    pingAnzahl: hb.pingAnzahl,
+    agenten: liste,
+    agentenUsd,
+    gesamt: letzteSumme,
+    modell: haupt.modell,
+    unbekannteModelle: [...unbekannt],
+    protokollUsd,
+    // Solange noch gelesen wird, ist der Rest nicht aussagekräftig.
+    rest: liest ? 0 : basis - protokollUsd,
+    vorgaenger: haupt.vorgaenger,
+    vorClear,
+    liest,
+  }
+  await update($, bericht, () => neu)
+}
+
 async function zaehlen($: $) {
-  if (laeuftZaehlen) return
+  if (laeuftZaehlen) {
+    nochmal = true
+    return
+  }
   laeuftZaehlen = true
+  nochmal = false
   try {
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) return
@@ -116,23 +253,38 @@ async function zaehlen($: $) {
         vorClear = Number(await $.store.get(`vorClear:${transcriptPath}`)) || 0
       }
       clearGemeldet = false
-      haupt = new Leser()
       hauptPfad = transcriptPath
       agenten.clear()
+      // Gemerkten Lesestand übernehmen: Dann ist nur Neues nachzulesen.
+      const g = await lesestandLaden($, transcriptPath)
+      haupt = Leser.aus(g?.haupt)
+      for (const [datei, a] of Object.entries(g?.agenten ?? {})) {
+        agenten.set(datei, { name: a.name, leser: Leser.aus(a.stand) })
+      }
+      if (!g) {
+        // Zum ersten Mal: Restzeit und Summe sofort aus dem Ende des Protokolls
+        // und von Claude Code, die Aufschlüsselung danach im Hintergrund.
+        try { await spurUebernehmen($, (await endeLesen($, transcriptPath)).spur) } catch {}
+      } else {
+        await spurUebernehmen($, haupt.spur)
+      }
     }
-    await nachlesen($, transcriptPath, haupt)
+    const zwischendurch = async () => {
+      await berichten($, transcriptPath, true)
+      await lesestandSpeichern($, transcriptPath)
+    }
+    await berichten($, transcriptPath, true)
 
-    // Meldet die App keinen Cache-Stand oder ist das Protokoll neuer als der
-    // gemerkte, die Restzeit aus der letzten Antwort schätzen.
-    const geschaetzt = ausSpur(haupt.spur)
-    const c = await read($, cache)
-    if (geschaetzt && (!c?.expiresAt || c.geschaetzt || geschaetzt.expiresAt! > c.expiresAt + 10 * 60_000)) {
-      await merkeCache($, geschaetzt)
-      await scharfStellen($)
+    const leser = haupt
+    if (!(await nachlesen($, transcriptPath, leser, zwischendurch))) {
+      haupt = new Leser()
+      await nachlesen($, transcriptPath, haupt, zwischendurch)
     }
+    await spurUebernehmen($, haupt.spur)
 
     const ordner = transcriptPath.replace(/\.jsonl$/, '') + '/subagents'
     if (await $.fs.exists(ordner)) {
+      let neuGelesen = 0
       for (const f of await $.fs.list(ordner)) {
         if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
         let a = agenten.get(f.name)
@@ -145,56 +297,23 @@ async function zaehlen($: $) {
           a = { leser: new Leser(), name }
           agenten.set(f.name, a)
         }
-        if (f.size > a.leser.offset) await nachlesen($, `${ordner}/${f.name}`, a.leser)
+        if (f.size === a.leser.offset) continue
+        const pfad = `${ordner}/${f.name}`
+        if (!(await nachlesen($, pfad, a.leser, zwischendurch))) {
+          a.leser = new Leser()
+          await nachlesen($, pfad, a.leser, zwischendurch)
+        }
+        if (++neuGelesen % 10 === 0) await zwischendurch()
       }
     }
 
-    const hb = haupt.bilanz()
-    const unbekannt = new Set(hb.unbekannt)
-    const liste: Bericht['agenten'] = []
-    for (const a of agenten.values()) {
-      const b = a.leser.bilanz()
-      for (const m of b.unbekannt) unbekannt.add(m)
-      const usd = summe(addiere(b.normal, b.ping))
-      if (usd > 0) liste.push({ name: a.name, usd })
-    }
-    liste.sort((x, y) => y.usd - x.usd)
-    const agentenUsd = liste.reduce((s, a) => s + a.usd, 0)
-    const protokollUsd = summe(hb.normal) + summe(hb.ping) + agentenUsd
-
-    // Claude Codes eigene Zählung (wie /cost) enthält auch Zusammenfassungen,
-    // Hintergrundanfragen und bei fortgesetzten Sitzungen deren Vorgänger.
-    const engine = (await $.session.usage()).cost?.usd
-    if (ausstehendClear) {
-      // Fängt Claude Code nach /clear bei null an, den alten Stand übernehmen.
-      const neuStart = engine === undefined || ausstehendClear.engine === undefined
-        || engine < ausstehendClear.engine
-      vorClear = neuStart ? ausstehendClear.summe : vorClear
-      ausstehendClear = null
-      await $.store.set(`vorClear:${transcriptPath}`, vorClear)
-    }
-    const basis = Math.max(engine ?? 0, protokollUsd)
-    letzteEngine = engine
-    letzteSumme = vorClear + basis
-    const neu: Bericht = {
-      haupt: hb.normal,
-      ping: hb.ping,
-      pingAnzahl: hb.pingAnzahl,
-      agenten: liste,
-      agentenUsd,
-      gesamt: letzteSumme,
-      modell: haupt.modell,
-      unbekannteModelle: [...unbekannt],
-      protokollUsd,
-      rest: basis - protokollUsd,
-      vorgaenger: haupt.vorgaenger,
-      vorClear,
-    }
-    await update($, bericht, () => neu)
+    await berichten($, transcriptPath, false)
+    await lesestandSpeichern($, transcriptPath)
   } catch {
     // Datei gerade nicht lesbar: beim naechsten Anlass erneut versuchen.
   } finally {
     laeuftZaehlen = false
+    if (nochmal) spaeterZaehlen($)
   }
 }
 
@@ -575,6 +694,9 @@ export const register: Register = on => {
               {zeile('Summe', dollar(b.gesamt), 'fett')}
             </Box>
           ) : <Text dimColor>wird gelesen …</Text>,
+          b?.liest
+            ? <Text dimColor size="footnote">Die Aufschlüsselung wird im Hintergrund berechnet. Bei großen Chats dauert das beim ersten Mal eine Weile; die Summe stimmt schon.</Text>
+            : null,
           b && b.unbekannteModelle.length > 0
             ? <Text color="warning" size="footnote">{`⚠ Preis unbekannt für ${b.unbekannteModelle.join(', ')}. Wie Opus 5.5 gerechnet, Summe darum nur ungefähr.`}</Text>
             : null,

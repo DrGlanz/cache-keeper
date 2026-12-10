@@ -34,6 +34,8 @@ export type Bericht = {
   vorgaenger: boolean
   /** Kosten vor einem /clear in dieser Sitzung. */
   vorClear: number
+  /** Die Protokolle werden gerade (zum ersten Mal) im Hintergrund gelesen: Aufschlüsselung unvollständig. */
+  liest: boolean
 }
 
 declare module 'claude-code' {

@@ -80,8 +80,6 @@ export function kosten(modell: string | undefined, u: Nutzung): Posten {
 /** Kennzeichen am Anfang jeder Warmhalte-Nachricht. */
 export const MARKE = '⟳ Warmhalten'
 
-type Eintrag = { modell?: string; nutzung: Nutzung; ping: boolean }
-
 /** UTF-8-Laenge einer Zeichenkette in Bytes. */
 export function utf8Laenge(s: string): number {
   let n = 0
@@ -107,10 +105,6 @@ function textVon(inhalt: unknown): string | undefined {
   return undefined // nur Werkzeug-Ergebnisse
 }
 
-/**
- * Liest eine Protokolldatei (.jsonl) stueckweise mit und sammelt die Nutzung
- * jeder Antwort. Gleiche Antwort-IDs (gestreamte Teilzeilen) zaehlen einmal.
- */
 /** Was das Protokoll über den Cache verrät, wenn die App selbst nichts meldet. */
 export type Spur = {
   /** Zeitpunkt der letzten Antwort bzw. der letzten Zusammenfassung (ms). */
@@ -122,14 +116,91 @@ export type Spur = {
   kompaktiert: boolean
 }
 
+/** Zwischenstand eines Lesers, klein genug zum Speichern. */
+export type LeserStand = {
+  offset: number
+  modell?: string
+  spur?: Spur
+  vorgaenger: boolean
+  imPing: boolean
+  normal: Posten
+  ping: Posten
+  pingAnzahl: number
+  unbekannt: string[]
+  zuletzt: [string, Posten, boolean][]
+}
+
+/** So viele der letzten Antworten bleiben einzeln, damit gestreamte Teilzeilen einmal zählen. */
+const ZULETZT = 6
+
+/**
+ * Liest eine Protokolldatei (.jsonl) stückweise mit und führt laufende Summen.
+ * Gestreamte Teilzeilen derselben Antwort folgen aufeinander; die letzten
+ * Antworten bleiben darum einzeln, und eine Wiederholung ersetzt ihren Beitrag.
+ */
 export class Leser {
   offset = 0
   modell?: string
   spur?: Spur
   /** Die Unterhaltung setzt eine andere fort (fortgesetzt oder abgespalten). */
   vorgaenger = false
-  private nachId = new Map<string, Eintrag>()
   private imPing = false
+  private normal = leer()
+  private ping = leer()
+  private pingAnzahl = 0
+  private unbekannt = new Set<string>()
+  private zuletzt = new Map<string, { k: Posten; ping: boolean }>()
+
+  static aus(st: LeserStand | undefined): Leser {
+    const l = new Leser()
+    if (!st || typeof st.offset !== 'number') return l
+    l.offset = st.offset
+    l.modell = st.modell
+    l.spur = st.spur
+    l.vorgaenger = !!st.vorgaenger
+    l.imPing = !!st.imPing
+    l.normal = { ...leer(), ...st.normal }
+    l.ping = { ...leer(), ...st.ping }
+    l.pingAnzahl = st.pingAnzahl || 0
+    l.unbekannt = new Set(st.unbekannt ?? [])
+    for (const [id, k, p] of st.zuletzt ?? []) l.zuletzt.set(id, { k, ping: p })
+    return l
+  }
+
+  /** Zwischenstand zum Speichern; `letzte` begrenzt die einzeln gemerkten Antworten. */
+  stand(letzte = ZULETZT): LeserStand {
+    return {
+      offset: this.offset,
+      modell: this.modell,
+      spur: this.spur,
+      vorgaenger: this.vorgaenger,
+      imPing: this.imPing,
+      normal: this.normal,
+      ping: this.ping,
+      pingAnzahl: this.pingAnzahl,
+      unbekannt: [...this.unbekannt],
+      zuletzt: [...this.zuletzt].slice(-letzte).map(([id, e]) => [id, e.k, e.ping] as [string, Posten, boolean]),
+    }
+  }
+
+  private buchen(id: string, modell: string | undefined, nutzung: Nutzung, ping: boolean) {
+    const alt = this.zuletzt.get(id)
+    if (alt) {
+      // Dieselbe Antwort noch einmal (gestreamt): alten Beitrag ersetzen.
+      if (alt.ping) this.ping = addiere(this.ping, minus(alt.k))
+      else this.normal = addiere(this.normal, minus(alt.k))
+      this.zuletzt.delete(id)
+      ping = alt.ping
+    } else if (ping) {
+      this.pingAnzahl++
+    }
+    const k = kosten(modell, nutzung)
+    if (!preisFuer(modell).bekannt) this.unbekannt.add(modell ?? '(ohne Namen)')
+    if (ping) this.ping = addiere(this.ping, k)
+    else this.normal = addiere(this.normal, k)
+    this.zuletzt.set(id, { k, ping })
+    while (this.zuletzt.size > ZULETZT) this.zuletzt.delete(this.zuletzt.keys().next().value!)
+  }
 
   zeilen(text: string) {
     for (const zeile of text.split('\n')) {
@@ -164,7 +235,7 @@ export class Leser {
         const msg = z.message
         const id = msg?.id ?? z.uuid
         if (!msg?.usage || !id || msg.model === '<synthetic>') continue
-        this.nachId.set(id, { modell: msg.model, nutzung: msg.usage, ping: this.imPing })
+        this.buchen(id, msg.model, msg.usage, this.imPing)
         if (msg.model) this.modell = msg.model
         const at = Date.parse(z.timestamp ?? '')
         if (Number.isFinite(at)) {
@@ -185,17 +256,12 @@ export class Leser {
 
   /** Kosten getrennt nach normal und Warmhalten. */
   bilanz(): { normal: Posten; ping: Posten; pingAnzahl: number; unbekannt: string[] } {
-    let normal = leer()
-    let ping = leer()
-    let pingAnzahl = 0
-    const unbekannt = new Set<string>()
-    for (const e of this.nachId.values()) {
-      const k = kosten(e.modell, e.nutzung)
-      if (!preisFuer(e.modell).bekannt) unbekannt.add(e.modell ?? '(ohne Namen)')
-      if (e.ping) { ping = addiere(ping, k); pingAnzahl++ } else normal = addiere(normal, k)
-    }
-    return { normal, ping, pingAnzahl, unbekannt: [...unbekannt] }
+    return { normal: this.normal, ping: this.ping, pingAnzahl: this.pingAnzahl, unbekannt: [...this.unbekannt] }
   }
+}
+
+function minus(p: Posten): Posten {
+  return { ein: -p.ein, aus: -p.aus, lesen: -p.lesen, schreiben: -p.schreiben }
 }
 
 /** Kosten des Neuaufbaus und des Lesens fuer eine Cache-Groesse. */
