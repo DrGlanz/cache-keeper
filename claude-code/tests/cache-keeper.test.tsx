@@ -83,7 +83,7 @@ test('Leiste: eine Zeile mit Restzeit, Kosten, Neuaufbau und Details-Knopf', asy
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await uhr.advance(3000)
 
-  for (const surface of ['terminal', 'desktop'] as const) {
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...LEISTE, surface } as never)
     const zeile = (await ui.find({ type: 'Text', text: /^●/ }))?.text ?? ''
     expect(zeile).toMatch(/^●  Cache 4[67]:\d\d  ·  Sitzung 0,8\d \$  ·  Auffrischen ≈ 0,03 \$  ·  Neuaufbau ≈ 1,08 \$$/)
@@ -122,7 +122,7 @@ test('Seitenfenster zeichnet sich auf jeder Oberflaeche', async ($, on) => {
   const uhr = welt(on, 1_000_000)
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await uhr.advance(3000)
-  for (const surface of ['terminal', 'desktop'] as const) {
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface } as never)
     expect((await ui.find({ type: 'Text', text: /^4[67]:\d\d$/ }))?.text).toMatch(/^4[67]:\d\d$/)
     expect((await ui.find({ type: 'Text', text: /^1,08 \$$/ }))?.text).toBe('1,08 $')
@@ -287,7 +287,7 @@ test('Nach einem Neustart liest das Plugin nur Neues, nicht das ganze Protokoll'
   vorher.zeilen(PROTOKOLL)
   vorher.offset = new TextEncoder().encode(PROTOKOLL).length
   const uhr = mock.clock(on, { now: jetzt })
-  mock.store(on, { 'lesen:s': { at: 0, haupt: vorher.stand(), agenten: {} } })
+  mock.store(on, { 'lesen:s': { v: 2, at: 0, haupt: vorher.stand(), agenten: {} } })
   on('command.register', () => ({ value: { command: 'cache' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -321,9 +321,11 @@ test('Kennt die App das Protokoll beim Start noch nicht, holt das Plugin es kurz
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 3 } } }) as never)
   let bereit = false
+  let gelesen = 0
   on('session.info', () => ({ value: { transcriptPath: bereit ? '/t/s.jsonl' : undefined } }) as never)
   on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(PROTOKOLL).length, mtimeMs: 0, isLink: false } }) as never)
   on('fs.read', (_, e) => {
+    gelesen++
     const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
     return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
   })
@@ -331,9 +333,12 @@ test('Kennt die App das Protokoll beim Start noch nicht, holt das Plugin es kurz
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await uhr.advance(1000)
   const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
-  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).not.toMatch(/Sitzung/)
+  // Die Summe kennt die App auch ohne Protokoll.
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 3,00 \$/)
+  expect(gelesen).toBe(0)
   bereit = true
   await uhr.advance(6000)
+  expect(gelesen > 0).toBe(true)
   expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 3,00 \$/)
   await leiste.unmount()
 })
@@ -373,4 +378,192 @@ test('Sehr lange Pfade (ueber 256 Zeichen) gehen nicht in Speicherschluessel ein
   expect(schluessel.every(k => k.length <= 256)).toBe(true)
   expect(schluessel).toContain('lesen:60fdb040-3ab1-4686-9c35-6baaef18b971')
   await leiste.unmount()
+})
+
+// ---- 0.7.0: Funde der Codeprüfung ----
+
+const T0 = Date.parse('2026-12-10T10:00:00Z')
+const zeit = (min: number) => new Date(T0 + min * MIN).toISOString()
+const antwort = (id: string, min: number, aus = 1_000_000) => ({
+  type: 'assistant', timestamp: zeit(min),
+  message: { id, model: 'claude-opus-5-5', usage: { input_tokens: 0, output_tokens: aus } },
+})
+const frage = (text: string, min: number) => ({ type: 'user', timestamp: zeit(min), message: { role: 'user', content: text } })
+const jsonl = (z: object[]) => z.map(x => JSON.stringify(x)).join('\n') + '\n'
+
+test('K1: Ein später angehängter zweiter Abdruck des Verlaufs zählt nicht noch einmal', () => {
+  const l = new Leser()
+  const verlauf = [frage('a', 0), antwort('m1', 1), frage('b', 2), antwort('m2', 3)]
+  l.zeilen(jsonl([...verlauf, antwort('m3', 4)]))
+  // Die App schreibt den Verlauf erneut ans Ende, dann geht es normal weiter.
+  l.zeilen(jsonl([...verlauf, frage('c', 5), antwort('m4', 6)]))
+  // 4 Antworten zu je 1 Mio. Ausgabe-Tokens (Opus 5.5: 20 $), nicht 6.
+  expect(Math.abs(summe(l.bilanz().normal) - 80) < 1e-6).toBe(true)
+  // Auch nach Speichern und Laden bleibt die Grenze erhalten.
+  const w = Leser.aus(JSON.parse(JSON.stringify(l.stand())))
+  w.zeilen(jsonl([antwort('m1', 1), antwort('m5', 7)]))
+  expect(Math.abs(summe(w.bilanz().normal) - 100) < 1e-6).toBe(true)
+})
+
+test('K9: Warmhalten zählt Nachrichten, nicht Antworten', () => {
+  const l = new Leser()
+  l.zeilen(jsonl([
+    { ...frage('⟳ Warmhalten 1/8 (automatisch): Ich überlege noch.', 0) },
+    antwort('w1', 1, 10), antwort('w2', 2, 10), // Werkzeugaufruf: zwei Antworten
+  ]))
+  expect(l.bilanz().pingAnzahl).toBe(1)
+})
+
+test('K2: Eine Zeile über 1 MiB hält das Lesen nicht an', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [] } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '/t/lang.jsonl' } }) as never)
+  // Ein Bild in einer Zeile (1,5 MiB, mit Umlauten an der Schnittstelle), davor und danach je eine Antwort.
+  const bild = 'ä'.repeat(800_000)
+  const bytes = new TextEncoder().encode(jsonl([antwort('m1', 1), frage(bild, 2), antwort('m2', 3)]))
+  on('fs.stat', () => ({ value: { kind: 'file', size: bytes.length, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const o = (e as { options?: { offset?: number; length?: number; as?: string } }).options ?? {}
+    const off = o.offset ?? 0
+    const teil = bytes.slice(off, o.length ? off + o.length : undefined)
+    return { value: o.as === 'bytes' ? { base64: teil.toBase64() } : new TextDecoder().decode(teil) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 40,00 \$/)
+  await leiste.unmount()
+})
+
+test('K4: /clear nimmt die alten Kosten immer mit, auch wenn danach mehr anfällt', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let usd = 0.2
+  let pfad = '/t/a.jsonl'
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd } } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: pfad } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', () => ({ value: '' }) as never)
+  on('fs.exists', () => ({ value: false }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  await $.session.end({ reason: 'clear', sessionId: 'a', resume: {} } as never)
+  pfad = '/t/b.jsonl'
+  usd = 0.6
+  await $.session.measure({ context: { tokens: 1 }, rateLimits: [], cost: { usd }, changed: ['cost'] } as never)
+  await uhr.advance(3000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  expect((await leiste.find({ type: 'Text', text: /^●/ }))?.text).toMatch(/Sitzung 0,80 \$/)
+  await leiste.unmount()
+})
+
+test('K3: Nach einem Chatwechsel feuert der Zeitplan des alten Chats nicht mehr', async ($, on) => {
+  const uhr = welt(on, 1_000_000, 6)
+  const gesendet: string[] = []
+  on('prompt.submit', (_, e) => {
+    gesendet.push(e.text)
+    return { text: e.text } as never
+  })
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const fenster = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  await fenster.press({ key: 'halten-an' })
+  await fenster.press({ key: 'halten-aus' }).catch(() => undefined)
+  await fenster.press({ key: 'halten-an' }).catch(() => undefined)
+  await $.session.end({ reason: 'resume', sessionId: 'a', resume: {} } as never)
+  await uhr.advance(70_000)
+  expect(gesendet.length).toBe(0)
+  await fenster.unmount()
+})
+
+test('K6: Ist der Speicher voll, räumt das Plugin vor dem Schreiben auf', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  const daten = new Map<string, unknown>()
+  const index: Record<string, number> = {}
+  for (let i = 0; i < 40; i++) { daten.set(`lesen:alt${i}`, { v: 2 }); index[`alt${i}`] = i }
+  daten.set('lesen-index', index)
+  on('store.get', (_, e) => ({ value: daten.get((e as { key: string }).key) }) as never)
+  on('store.keys', () => ({ value: [...daten.keys()] }) as never)
+  on('store.set', (_, e) => {
+    const { key, value } = e as unknown as { key: string; value: unknown }
+    // Mehr als 31 gemerkte Unterhaltungen passen nicht hinein.
+    if (key.startsWith('lesen:') && !daten.has(key) && [...daten.keys()].filter(k => k.startsWith('lesen:')).length >= 31) {
+      throw new Error('store full')
+    }
+    daten.set(key, value)
+    return { value: { isSet: true, version: 1 } } as never
+  })
+  on('store.delete', (_, e) => { daten.delete((e as { key: string }).key); return { value: undefined } as never })
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: 1 } } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '/t/neu.jsonl' } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: PROTOKOLL.length, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    const off = (e as { options?: { offset?: number } }).options?.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(PROTOKOLL).slice(off)) } as never
+  })
+  on('fs.exists', () => ({ value: false }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  const gemerkt = [...daten.keys()].filter(k => k.startsWith('lesen:'))
+  expect(gemerkt).toContain('lesen:neu')
+  expect(gemerkt.length <= 30).toBe(true)
+})
+
+test('Nach /clear gilt die Restzeit des alten Chats nicht mehr, und es wird nichts warmgehalten', async ($, on) => {
+  const jetzt = 1_000_000
+  const uhr = mock.clock(on, { now: jetzt })
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'cache' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  let alt = true
+  let pfad = '/t/a.jsonl'
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { tokens: 1 }, rateLimits: [], cost: { usd: alt ? 1 : 0 },
+      promptCache: alt ? { isWarm: true, ttl: '1h', expiresAt: jetzt + 6 * MIN, recacheTokens: 135000 } : undefined },
+  }) as never)
+  on('session.info', () => ({ value: { transcriptPath: pfad } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', () => ({ value: '' }) as never)
+  on('fs.exists', () => ({ value: false }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  const gesendet: string[] = []
+  on('prompt.submit', (_, e) => {
+    gesendet.push(e.text)
+    return { text: e.text } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await uhr.advance(3000)
+  const fenster = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
+  await fenster.press({ key: 'halten-an' })
+  await $.session.end({ reason: 'clear', sessionId: 'a', resume: {} } as never)
+  alt = false
+  pfad = '/t/b.jsonl'
+  await $.session.measure({ context: { tokens: 1 }, rateLimits: [], cost: { usd: 0 }, changed: ['cost'] } as never)
+  await uhr.advance(3000)
+  const leiste = await $.ui.mount({ ...LEISTE, surface: 'desktop' } as never)
+  const zeile = (await leiste.find({ type: 'Text', text: /^●/ }))?.text ?? ''
+  expect(zeile).toMatch(/^●  Cache –/)
+  expect(zeile).toMatch(/Sitzung 1,00 \$/)
+  await uhr.advance(10 * MIN)
+  expect(gesendet.length).toBe(0)
+  await leiste.unmount()
+  await fenster.unmount()
 })

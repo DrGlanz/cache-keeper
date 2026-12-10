@@ -53,7 +53,7 @@ Die Rückfrage „Add marketplace?“ mit `y` bestätigen, dann den vorgeschlage
 
 Claude Code zeigt vor der Installation einen Hinweis, dass ein Plugin eigenen Code auf deinem Rechner ausführt. Den gesamten Code findest du hier im Ordner `claude-code`.
 
-**Aktualisieren:** `/plugin marketplace update cache-keeper`, oder im Plugin-Menü der App.
+**Aktualisieren:** `/plugin marketplace update cache-keeper`, oder im Plugin-Menü der App. Eine neue Version gilt erst in neu geöffneten bzw. neu gestarteten Chats.
 **Entfernen:** `/plugin uninstall cache-keeper`, oder im Plugin-Menü der App.
 
 ### Ohne Marketplace (von Hand)

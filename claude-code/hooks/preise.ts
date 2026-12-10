@@ -128,6 +128,8 @@ export type LeserStand = {
   pingAnzahl: number
   unbekannt: string[]
   zuletzt: [string, Posten, boolean][]
+  /** Zeitpunkt der jüngsten gezählten Antwort (ms); Älteres ist eine Kopie. */
+  bisAt?: number
 }
 
 /** So viele der letzten Antworten bleiben einzeln, damit gestreamte Teilzeilen einmal zählen. */
@@ -150,6 +152,12 @@ export class Leser {
   private pingAnzahl = 0
   private unbekannt = new Set<string>()
   private zuletzt = new Map<string, { k: Posten; ping: boolean }>()
+  /**
+   * Zeitpunkt der jüngsten gezählten Antwort. Die App schreibt den bisherigen
+   * Verlauf mitunter ein zweites Mal ans Ende des Protokolls (gleiche IDs,
+   * gleiche Zeitstempel); was älter ist als das schon Gezählte, ist so eine Kopie.
+   */
+  private bisAt = 0
 
   static aus(st: LeserStand | undefined): Leser {
     const l = new Leser()
@@ -164,6 +172,7 @@ export class Leser {
     l.pingAnzahl = st.pingAnzahl || 0
     l.unbekannt = new Set(st.unbekannt ?? [])
     for (const [id, k, p] of st.zuletzt ?? []) l.zuletzt.set(id, { k, ping: p })
+    l.bisAt = st.bisAt || 0
     return l
   }
 
@@ -179,7 +188,10 @@ export class Leser {
       ping: this.ping,
       pingAnzahl: this.pingAnzahl,
       unbekannt: [...this.unbekannt],
-      zuletzt: [...this.zuletzt].slice(-letzte).map(([id, e]) => [id, e.k, e.ping] as [string, Posten, boolean]),
+      zuletzt: letzte > 0
+        ? [...this.zuletzt].slice(-letzte).map(([id, e]) => [id, e.k, e.ping] as [string, Posten, boolean])
+        : [],
+      bisAt: this.bisAt,
     }
   }
 
@@ -191,8 +203,6 @@ export class Leser {
       else this.normal = addiere(this.normal, minus(alt.k))
       this.zuletzt.delete(id)
       ping = alt.ping
-    } else if (ping) {
-      this.pingAnzahl++
     }
     const k = kosten(modell, nutzung)
     if (!preisFuer(modell).bekannt) this.unbekannt.add(modell ?? '(ohne Namen)')
@@ -213,7 +223,7 @@ export class Leser {
         }
       } else if (z?.type === 'system' && z.subtype === 'compact_boundary') {
         const at = Date.parse(z.timestamp ?? '')
-        if (Number.isFinite(at)) {
+        if (Number.isFinite(at) && at >= this.bisAt) {
           this.spur = {
             at,
             tokens: Number(z.compactMetadata?.postTokens) || this.spur?.tokens || 0,
@@ -230,15 +240,24 @@ export class Leser {
           const absender = z.origin?.name
           this.imPing = absender === 'cache-keeper' || absender === 'cache-wacht'
             || t.slice(0, 300).includes(MARKE)
+          // Gezählt werden die Nachrichten, nicht die Antworten darauf (eine
+          // Antwort mit Werkzeugaufruf besteht aus mehreren); Kopien nicht.
+          const at = Date.parse(z.timestamp ?? '')
+          if (this.imPing && !(Number.isFinite(at) && at < this.bisAt)) this.pingAnzahl++
         }
       } else if (z?.type === 'assistant') {
         const msg = z.message
         const id = msg?.id ?? z.uuid
         if (!msg?.usage || !id || msg.model === '<synthetic>') continue
+        const at = Date.parse(z.timestamp ?? '')
+        // Kopie eines schon gezählten Abschnitts: überspringen.
+        if (Number.isFinite(at) && at < this.bisAt && !this.zuletzt.has(id)) continue
         this.buchen(id, msg.model, msg.usage, this.imPing)
         if (msg.model) this.modell = msg.model
-        const at = Date.parse(z.timestamp ?? '')
-        if (Number.isFinite(at)) {
+        // Eine Kopie der letzten Antworten ersetzt nur ihren Beitrag; die
+        // Restzeit-Spur (etwa "nach Zusammenfassung") bleibt.
+        if (Number.isFinite(at) && at >= this.bisAt) {
+          this.bisAt = at
           const u: Nutzung = msg.usage
           const w1 = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
           const w5 = u.cache_creation?.ephemeral_5m_input_tokens ?? 0

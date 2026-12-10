@@ -35,8 +35,7 @@ let hauptPfad = ''
 // Kosten vor einem /clear: Claude Code fängt dann bei null an, die Summe nicht.
 let vorClear = 0
 let letzteSumme = 0
-let letzteEngine: number | undefined
-let ausstehendClear: { summe: number; engine?: number } | null = null
+let ausstehendClear: { summe: number } | null = null
 // Nur ein echtes /clear trägt die Kosten weiter, nicht /resume oder /branch.
 let clearGemeldet = false
 const agenten = new Map<string, { leser: Leser; name: string }>()
@@ -44,6 +43,7 @@ let zaehlenTimer: Timer | undefined
 let haltenTimer: Timer | undefined
 let laeuftZaehlen = false
 let nochmal = false
+let ohnePfad = 0
 let stelle = ''
 
 async function schritt(_$: $, s: string) {
@@ -91,6 +91,8 @@ function stand(pc: SessionPromptCache | undefined): CacheStand | null {
 
 /** Gemerkter Lesestand einer Unterhaltung, damit ein Neustart nicht alles neu liest. */
 type Gemerkt = {
+  /** Fassung: Ältere Stände zählten kopierte Abschnitte doppelt und gelten nicht mehr. */
+  v: 2
   at: number
   haupt: LeserStand
   agenten: Record<string, { name: string; stand: LeserStand }>
@@ -107,22 +109,74 @@ function warten($: $, ms: number) {
   return new Promise<void>(fertig => { $.clock.after(ms, () => fertig()) })
 }
 
+/** Größte Zeile, die noch am Stück gelesen wird (Grenze der App: 4 MiB je Lesen). */
+const ZEILE_MAX = 4 * 1024 * 1024
+
+/**
+ * Laufnummer und Lebenszeichen des Zähllaufs. Hängt ein Lauf (etwa weil ein
+ * Zeitgeber nie auslöst), übernimmt nach PULS_MAX ein neuer; der alte bricht
+ * beim nächsten Lebenszeichen ab.
+ */
+let lauf = 0
+let pulsAt = 0
+const PULS_MAX = 2 * 60_000
+
+async function puls($: $, meinLauf: number) {
+  if (meinLauf !== lauf) throw new Error('abgelöst')
+  pulsAt = await $.clock.now()
+}
+
+/** Ob die Datei schon da ist; andere Lesefehler gehen weiter an den Aufrufer. */
+async function gibtEs($: $, pfad: string) {
+  try {
+    await $.fs.stat(pfad)
+    return true
+  } catch (fehler) {
+    if (/ENOENT/.test(String(fehler))) return false
+    throw fehler
+  }
+}
+
+/** Byte-Versatz hinter dem nächsten Zeilenumbruch ab `von`, oder -1, wenn keiner folgt. */
+async function naechsteZeile($: $, pfad: string, von: number, size: number) {
+  let pos = von
+  while (pos < size) {
+    const { base64 } = (await $.fs.read(pfad, { as: 'bytes', offset: pos, length: STUECK })) as { base64: string }
+    const bytes = Uint8Array.fromBase64(base64)
+    if (bytes.length === 0) return -1
+    const i = bytes.indexOf(10)
+    if (i >= 0) return pos + i + 1
+    pos += bytes.length
+  }
+  return -1
+}
+
 /**
  * Liest neue Zeilen einer Protokolldatei ab dem gemerkten Versatz. Liefert
  * false, wenn die Datei kürzer geworden ist (dann von vorn lesen).
  */
-async function nachlesen($: $, pfad: string, leser: Leser, zwischendurch?: () => Promise<void>) {
+async function nachlesen(
+  $: $, pfad: string, leser: Leser, zwischendurch?: () => Promise<void>, meinLauf?: number,
+) {
   const { size } = await $.fs.stat(pfad)
   if (size < leser.offset) return false
   let stuecke = 0
   while (leser.offset < size) {
+    if (meinLauf !== undefined) await puls($, meinLauf)
     const text = await $.fs.read(pfad, { offset: leser.offset, length: STUECK })
+    if (meinLauf !== undefined && meinLauf !== lauf) throw new Error('abgelöst')
     if (typeof text !== 'string' || text.length === 0) break
     const ende = text.lastIndexOf('\n')
     if (ende < 0) {
-      // Zeile laenger als ein Stueck oder noch nicht fertig geschrieben.
-      if (leser.offset + STUECK < size) leser.offset += STUECK
-      break
+      // Eine Zeile länger als ein Stück (z. B. mit Bildern) oder die letzte,
+      // noch nicht fertig geschriebene: Ende der Zeile byte-genau suchen.
+      const naechste = await naechsteZeile($, pfad, leser.offset + STUECK, size)
+      if (naechste < 0) break // noch nicht fertig geschrieben: beim nächsten Mal
+      if (naechste - leser.offset <= ZEILE_MAX) {
+        leser.zeilen(String(await $.fs.read(pfad, { offset: leser.offset, length: naechste - leser.offset })))
+      }
+      leser.offset = naechste
+      continue
     }
     const fertig = text.slice(0, ende + 1)
     leser.zeilen(fertig)
@@ -162,26 +216,53 @@ function merkSchluessel(pfad: string) {
 async function lesestandLaden($: $, pfad: string): Promise<Gemerkt | undefined> {
   try {
     const g = (await $.store.get(merkSchluessel(pfad))) as Gemerkt | undefined
-    return g && g.haupt ? g : undefined
+    return g && g.haupt && g.v === 2 ? g : undefined
   } catch {
     return undefined
+  }
+}
+
+let indexAbgeglichen = false
+
+/** Hält höchstens `behalten` gemerkte Unterhaltungen; die ältesten fliegen raus. */
+async function aufraeumen($: $, index: Record<string, number>, behalten: number, ausser: string) {
+  if (!indexAbgeglichen) {
+    // Einmal je Start: Einträge, die im Verzeichnis fehlen (etwa weil zwei
+    // Sitzungen gleichzeitig schrieben), als älteste aufnehmen.
+    indexAbgeglichen = true
+    for (const k of await $.store.keys()) {
+      if (k.startsWith('lesen:') && !(k.slice(6) in index)) index[k.slice(6)] = 0
+    }
+  }
+  const alle = Object.entries(index).filter(([k]) => k !== ausser).sort((x, y) => y[1] - x[1])
+  for (const [alt] of alle.slice(Math.max(0, behalten - 1))) {
+    try { await $.store.delete(`lesen:${alt}`) } catch {}
+    delete index[alt]
   }
 }
 
 async function lesestandSpeichern($: $, pfad: string) {
   if (!haupt) return
   try {
-    const g: Gemerkt = { at: await $.clock.now(), haupt: haupt.stand(), agenten: {} }
-    // Bei Subagenten genügt die letzte Antwort einzeln: Ihre Protokolle sind fast immer fertig.
-    for (const [datei, a] of agenten) g.agenten[datei] = { name: a.name, stand: a.leser.stand(1) }
-    await $.store.set(merkSchluessel(pfad), g)
-    // Nur die zuletzt genutzten Unterhaltungen behalten.
+    const g: Gemerkt = { v: 2, at: await $.clock.now(), haupt: haupt.stand(), agenten: {} }
+    // Subagenten: Summen, Versatz und die letzten zwei Antworten (laufende
+    // Antworten kommen in Teilzeilen); ohne Restzeit-Spur.
+    for (const [datei, a] of agenten) {
+      const { spur: _s, ...st } = a.leser.stand(2)
+      g.agenten[datei] = { name: a.name, stand: st }
+    }
     const index = ((await $.store.get('lesen-index')) ?? {}) as Record<string, number>
-    index[kurz(pfad)] = g.at
-    const alle = Object.entries(index).sort((x, y) => y[1] - x[1])
-    for (const [alt] of alle.slice(MERKEN_MAX)) {
-      await $.store.delete(`lesen:${alt}`)
-      delete index[alt]
+    const ich = kurz(pfad)
+    // Erst aufräumen, dann schreiben: Ist der Speicher voll, scheitert sonst
+    // jedes Schreiben, und aufgeräumt würde nie.
+    await aufraeumen($, index, MERKEN_MAX, ich)
+    index[ich] = g.at
+    try {
+      await $.store.set(merkSchluessel(pfad), g)
+    } catch {
+      // Kein Platz: die Hälfte der übrigen Einträge löschen und noch einmal.
+      await aufraeumen($, index, Math.floor(MERKEN_MAX / 2), ich)
+      await $.store.set(merkSchluessel(pfad), g)
     }
     await $.store.set('lesen-index', index)
   } catch {
@@ -220,15 +301,18 @@ async function berichten($: $, transcriptPath: string, liest: boolean) {
   // Hintergrundanfragen und bei fortgesetzten Sitzungen deren Vorgänger.
   const engine = (await $.session.usage()).cost?.usd
   if (ausstehendClear) {
-    // Fängt Claude Code nach /clear bei null an, den alten Stand übernehmen.
-    const neuStart = engine === undefined || ausstehendClear.engine === undefined
-      || engine < ausstehendClear.engine
-    vorClear = neuStart ? ausstehendClear.summe : vorClear
-    ausstehendClear = null
-    await $.store.set(`vorClear:${kurz(transcriptPath)}`, vorClear)
+    // Claude Code fängt nach /clear bei null an: den alten Stand übernehmen.
+    vorClear = ausstehendClear.summe
+    if (transcriptPath) {
+      try {
+        await $.store.set(`vorClear:${kurz(transcriptPath)}`, vorClear)
+        ausstehendClear = null
+      } catch {
+        // Beim nächsten Bericht erneut speichern.
+      }
+    }
   }
   const basis = Math.max(engine ?? 0, protokollUsd)
-  letzteEngine = engine
   letzteSumme = vorClear + basis
   const neu: Bericht = {
     haupt: hb.normal,
@@ -251,28 +335,44 @@ async function berichten($: $, transcriptPath: string, liest: boolean) {
 
 async function zaehlen($: $) {
   if (laeuftZaehlen) {
-    nochmal = true
-    return
+    // Ein Lauf ohne Lebenszeichen seit PULS_MAX gilt als hängengeblieben.
+    if ((await $.clock.now()) - pulsAt < PULS_MAX) {
+      nochmal = true
+      // Wächter: Hängt der laufende Lauf, löst ihn dieser spätere ab.
+      spaeterZaehlen($, PULS_MAX + 1000)
+      return
+    }
   }
+  const meinLauf = ++lauf
   laeuftZaehlen = true
   nochmal = false
+  pulsAt = await $.clock.now()
   try {
     await schritt($, 'Protokoll suchen')
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) {
-      // Direkt nach dem Start kennt die App das Protokoll manchmal noch nicht.
-      nochmal = true
+      // Direkt nach dem Start kennt die App das Protokoll manchmal noch nicht;
+      // manche Sitzungen führen keins. Die Summe kennt die App trotzdem.
+      if (!haupt) haupt = new Leser()
+      await berichten($, '', false)
+      if (++ohnePfad <= 12) nochmal = true
       return
     }
+    ohnePfad = 0
     if (!haupt || hauptPfad !== transcriptPath) {
       if (haupt && clearGemeldet) {
         // /clear: die Kosten bis hier bleiben in der Summe (nur die Aufschlüsselung
-        // beginnt neu), auch über ein früheres /clear hinweg.
-        ausstehendClear = { summe: letzteSumme, engine: letzteEngine }
+        // beginnt neu), auch über ein früheres /clear hinweg. Die Summe hat
+        // session.end schon festgehalten.
+        ausstehendClear ??= { summe: letzteSumme }
       } else {
         // Erster Start, Neustart, /resume, /branch: der Stand dieses Chats.
+        ausstehendClear = null
         try { vorClear = Number(await $.store.get(`vorClear:${kurz(transcriptPath)}`)) || 0 } catch { vorClear = 0 }
       }
+      // Bei einem Wechsel im laufenden Prozess gilt die Restzeit des alten
+      // Chats nicht mehr; die des neuen kommt aus dessen Protokoll bzw. von der App.
+      if (haupt) await merkeCache($, null)
       clearGemeldet = false
       hauptPfad = transcriptPath
       agenten.clear()
@@ -291,20 +391,31 @@ async function zaehlen($: $) {
       } else {
         await spurUebernehmen($, haupt.spur)
       }
+      // Neuer Chat (Start, /clear, /resume): Warmhalten für diesen Chat planen.
+      await scharfStellen($)
+    }
+    if (!(await gibtEs($, transcriptPath))) {
+      // Neuer Chat vor der ersten Nachricht: noch nichts zu lesen.
+      await berichten($, transcriptPath, false)
+      try { await update($, diagnose, () => '') } catch {}
+      return
     }
     const zwischendurch = async () => {
+      if (meinLauf !== lauf) throw new Error('abgelöst')
       await berichten($, transcriptPath, true)
       await lesestandSpeichern($, transcriptPath)
     }
+    if (meinLauf !== lauf) return
     await schritt($, 'Summe berechnen')
     await berichten($, transcriptPath, true)
     await schritt($, 'Hauptprotokoll lesen')
 
     const leser = haupt
-    if (!(await nachlesen($, transcriptPath, leser, zwischendurch))) {
+    if (!(await nachlesen($, transcriptPath, leser, zwischendurch, meinLauf))) {
       haupt = new Leser()
-      await nachlesen($, transcriptPath, haupt, zwischendurch)
+      await nachlesen($, transcriptPath, haupt, zwischendurch, meinLauf)
     }
+    if (meinLauf !== lauf) return
     await spurUebernehmen($, haupt.spur)
 
     const ordner = transcriptPath.replace(/\.jsonl$/, '') + '/subagents'
@@ -324,26 +435,30 @@ async function zaehlen($: $) {
         }
         if (f.size === a.leser.offset) continue
         const pfad = `${ordner}/${f.name}`
-        if (!(await nachlesen($, pfad, a.leser, zwischendurch))) {
+        if (!(await nachlesen($, pfad, a.leser, zwischendurch, meinLauf))) {
           a.leser = new Leser()
-          await nachlesen($, pfad, a.leser, zwischendurch)
+          await nachlesen($, pfad, a.leser, zwischendurch, meinLauf)
         }
         if (++neuGelesen % 10 === 0) await zwischendurch()
       }
     }
 
+    if (meinLauf !== lauf) return
     await schritt($, 'Abschluss')
     await berichten($, transcriptPath, false)
     await lesestandSpeichern($, transcriptPath)
     try { await update($, diagnose, () => '') } catch {}
   } catch (fehler) {
+    if (meinLauf !== lauf) return // von einem neueren Lauf abgelöst
     try { await update($, diagnose, () => `bei „${stelle}“: ${String(fehler).slice(0, 300)}`) } catch {}
     // App noch nicht bereit oder Datei gerade nicht lesbar: gleich erneut versuchen,
     // nicht erst beim nächsten Anlass (der nach einem Neustart lange ausbleiben kann).
     nochmal = true
   } finally {
-    laeuftZaehlen = false
-    if (nochmal) spaeterZaehlen($, 5000)
+    if (meinLauf === lauf) {
+      laeuftZaehlen = false
+      if (nochmal) spaeterZaehlen($, 5000)
+    }
   }
 }
 
@@ -366,27 +481,41 @@ function sendezeit(c: CacheStand): number {
   return Math.min(normal, ablauf - ttlMs + TEST_STILLE_MS)
 }
 
+/** Mindestabstand zwischen zwei Warmhalte-Nachrichten. */
+const ABSTAND_MIN = 2 * 60_000
+/** Jede Planung bekommt eine Nummer; eine überholte stellt keinen Zeitgeber. */
+let planNr = 0
+
+/** Ersetzt den Zeitgeber, ohne dass zwei nebeneinander laufen. */
+function stelleZeitgeber($: $, nr: number, ms: number) {
+  if (nr !== planNr) return
+  haltenTimer?.cancel()
+  haltenTimer = $.clock.after(ms, () => void feuern($, nr))
+}
+
 /** Stellt den Zeitgeber fuer die naechste Warmhalte-Nachricht. */
 async function scharfStellen($: $) {
+  const nr = ++planNr
   haltenTimer?.cancel()
   haltenTimer = undefined
+  besetztVersuche = 0
   const hl = await read($, halten)
   const c = await read($, cache)
   if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
   const nun = await $.clock.now()
   if (nun >= c.expiresAt) return
-  const warte = Math.max(1000, sendezeit(c) - nun)
-  haltenTimer = $.clock.after(warte, () => void feuern($))
+  stelleZeitgeber($, nr, Math.max(1000, sendezeit(c) - nun))
 }
 
-function feuern($: $) {
-  return feuernUngesichert($).catch(() => {
+function feuern($: $, nr: number) {
+  return feuernUngesichert($, nr).catch(() => {
     // Zustand nicht lesbar: in einer Minute erneut versuchen.
-    haltenTimer = $.clock.after(60_000, () => void feuern($))
+    stelleZeitgeber($, nr, 60_000)
   })
 }
 
-async function feuernUngesichert($: $) {
+async function feuernUngesichert($: $, nr: number) {
+  if (nr !== planNr) return
   const hl = await read($, halten)
   const c = await read($, cache)
   if (!hl.an || hl.anzahl >= MAX || !c?.expiresAt) return
@@ -394,11 +523,20 @@ async function feuernUngesichert($: $) {
   if (nun >= c.expiresAt) return // schon kalt: Senden lohnt nicht mehr
   if (hauptTurns > 0 && besetztVersuche < 20) {
     // Claude arbeitet gerade: in 30 s erneut pruefen (hoechstens 10 min lang,
-    // falls ein Arbeitsende nicht gemeldet wurde).
+    // falls ein Arbeitsende nicht gemeldet wurde). Nach dem Turn plant
+    // turn.complete bzw. session.measure ohnehin neu.
     besetztVersuche++
-    haltenTimer = $.clock.after(30_000, () => void feuern($))
+    stelleZeitgeber($, nr, 30_000)
     return
   }
+  if (hl.letzteAt && nun - hl.letzteAt < ABSTAND_MIN) {
+    // Gerade erst gesendet (etwa wenn die Antwort scheiterte): kurz warten.
+    stelleZeitgeber($, nr, ABSTAND_MIN - (nun - hl.letzteAt))
+    return
+  }
+  if (nr !== planNr) return
+  planNr++ // diese Planung ist verbraucht; die nächste stellt turn.complete
+  haltenTimer = undefined
   besetztVersuche = 0
   hauptTurns = 0
   const n = hl.anzahl + 1
@@ -411,6 +549,8 @@ async function feuernUngesichert($: $) {
     })
   } catch {
     $.ui.toast('Cache-Keeper: Nachricht konnte nicht gesendet werden')
+    // Neu planen; der Mindestabstand verhindert eine schnelle Wiederholung.
+    await scharfStellen($)
   }
 }
 
@@ -508,8 +648,33 @@ async function leiste($: $, Box: any, Text: any, Button: any) {
 
 export const register: Register = on => {
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') clearGemeldet = true
+    // Ein laufender Zähllauf gehört zum alten Chat: ablösen, damit er nichts
+    // mehr in Anzeige oder Summe schreibt.
+    lauf++
+    laeuftZaehlen = false
+    if (e.reason === 'clear') {
+      clearGemeldet = true
+      // Die Summe jetzt festhalten, solange die App noch für den alten Chat zählt.
+      try {
+        if (haupt) await berichten($, hauptPfad, false)
+      } catch {}
+      ausstehendClear = { summe: letzteSumme }
+    }
+    // Der Zeitplan gehört zum alten Chat.
+    planNr++
+    haltenTimer?.cancel()
+    haltenTimer = undefined
+    hauptTurns = 0
+    besetztVersuche = 0
     return next(e)
+  })
+
+  // /clear und /resume im laufenden Prozess: sofort den neuen Chat lesen,
+  // damit die Leiste nicht bis zum ersten Turn den alten zeigt.
+  on('session.load', async ($, e, next) => {
+    const r = await next(e)
+    if (r.id) spaeterZaehlen($, 200)
+    return r
   })
 
   on('session.start', async ($, e, next) => {
@@ -545,14 +710,23 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
-    if (!(e as { agentId?: string }).agentId) hauptTurns = Math.max(0, hauptTurns - 1)
+    if (!(e as { agentId?: string }).agentId) {
+      hauptTurns = Math.max(0, hauptTurns - 1)
+      // Auch wenn die Anfrage scheiterte und die App keinen neuen Cache meldet:
+      // das Warmhalten wieder planen.
+      if (hauptTurns === 0) {
+        try { await scharfStellen($) } catch {}
+      }
+    }
     spaeterZaehlen($)
     return r
   })
 
-  // Schreibt der Mensch selbst, beginnt die Zaehlung von vorn.
+  // Schreibt der Mensch selbst, beginnt die Zaehlung von vorn: am Eingabefeld
+  // (composer), in der Desktop-App (sdk) oder vom Handy (bridge).
   on('prompt.submit', async ($, e, next) => {
-    if (e.origin.kind === 'composer') {
+    const k = e.origin.kind
+    if (k === 'composer' || k === 'sdk' || k === 'bridge') {
       const hl = await read($, halten)
       if (hl.anzahl > 0) {
         await merkeHalten($, x => ({ ...x, anzahl: 0 }))
